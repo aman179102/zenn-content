@@ -1,5 +1,5 @@
 ---
-title: "React useEffect の非同期ハイドレーション競合を防ぐ設計パターン"
+title: "React useEffectで非同期ハイドレーション競合を防ぐ設計パターン"
 emoji: "⚛️"
 type: "tech"
 topics: ["react", "typescript", "nextjs", "frontend", "debugging"]
@@ -8,37 +8,38 @@ published: true
 
 ## 背景と課題
 
-React でサーバーサイドレンダリング（SSR）を行う際、**ハイドレーション**（サーバーで生成した HTML をクライアント側で再利用するプロセス）と **非同期データフェッチ** が同時に発生すると、子コンポーネントの `useEffect` が親コンポーネントの遅延状態更新に上書きされることがあります。  
+React でサーバーサイドレンダリング（SSR）とクライアントサイドハイドレーションを組み合わせる際、`useEffect` 内で非同期に取得したデータを state にセットすると、**親コンポーネントのハイドレーションが遅れた結果、子コンポーネントの `useEffect` が上書きされてしまう** という競合が発生します。  
 この競合は以下のようなケースで顕著です。
 
-1. **親コンポーネント** が `useEffect` 内で API を呼び出し、取得したデータを `state` にセットする。  
-2. **子コンポーネント** はマウント時に `useEffect` で初期化処理（例えばローカルストレージから値を読み込む）を行う。  
-3. 親のフェッチが遅延し、子の `useEffect` が先に実行される。  
-4. 親がデータをセットした瞬間に子の `state` が上書きされ、期待した初期化が失われる。
+1. **親が SSR で初期状態を持ち、クライアント側で再フェッチ**  
+   - SSR で取得した値を `props` として渡すが、クライアント側で同じ API を再度呼び出し、結果を `useState` にセットする。  
+2. **子が親から渡された値を `useEffect` で加工して表示**  
+   - 親の状態が更新されるタイミングと子の `useEffect` が実行されるタイミングがずれると、子の加工結果が古い状態に基づいてしまう。
 
-このような競合は、UI の一貫性を損ない、ユーザー体験を低下させます。  
-そこで、**子コンポーネントのマウント時処理を親の非同期更新から守る設計パターン** を紹介します。
+こうした競合は UI の一貫性を失わせ、デバッグが難しくなるため、**「親のハイドレーションが遅れた際に子の `useEffect` が正しいデータで実行される」** ことを保証する設計パターンが必要です。
 
 ## 解決アーキテクチャ
 
-### 1. `useRef` で「遅延更新」を保持
+### 1. `useRef` で「最新の親状態」を保持
 
-親コンポーネントは、非同期フェッチの結果を `state` にセットする前に `ref` に保持します。  
-`ref` は再レンダリングをトリガーしないため、子コンポーネントの `useEffect` が実行された後でも安全に値を保持できます。
+- 親コンポーネントは `useRef` を使い、**常に最新の状態**を参照できるようにします。  
+- 子コンポーネントは `props` ではなく、親から渡された `ref` を読み取り、`useEffect` 内で参照します。  
+- これにより、親が再ハイドレーションした際に `ref.current` が更新され、子はその値を即座に取得できます。
 
-### 2. 子コンポーネントで「状態統合」フックを利用
+### 2. `useEffect` の依存配列に `ref.current` を入れない
 
-子コンポーネントは、`useEffect` 内で `ref` の値を確認し、必要に応じて自身の `state` を更新します。  
-これにより、親の遅延更新が子の初期化を上書きすることを防げます。
+- `ref.current` は変更検知ができないため、依存配列に入れずに **`useEffect` を一度だけ実行**します。  
+- その後、子は `ref.current` を直接参照し、必要に応じて `setState` で再レンダリングします。
 
-### 3. `useLayoutEffect` でハイドレーション完了を検知
+### 3. ステートの「再調整」ロジック
 
-SSR では、ハイドレーションが完了したタイミングで `useLayoutEffect` を実行すると、DOM が確定した状態で副作用を走らせられます。  
-親が `state` を更新するタイミングを `useLayoutEffect` で制御し、子の `useEffect` が先に走るようにします。
+- 子が `useEffect` 内で加工した結果を state にセットする際、**親から渡された最新値と照合**します。  
+- もし親の値が更新されていれば、子は再計算を行い、state を更新します。  
+- これにより、親のハイドレーション遅延による古い値の上書きを防げます。
 
 ## 実装コード
 
-### 1. 親コンポーネント（`Parent.tsx`）
+### ① 親コンポーネント（TypeScript）
 
 ```tsx
 import React, { useState, useEffect, useRef } from 'react';
@@ -49,32 +50,25 @@ type Data = { id: number; value: string };
 const Parent: React.FC = () => {
   // SSR で渡された初期データ
   const [data, setData] = useState<Data | null>(null);
-  // 非同期フェッチ結果を保持する ref
-  const pendingDataRef = useRef<Data | null>(null);
+  // 最新のデータを保持する ref
+  const dataRef = useRef<Data | null>(null);
 
-  // サーバーサイドで渡されたデータを state にセット
+  // クライアント側で再フェッチ
   useEffect(() => {
-    // ここでは仮にサーバーから渡されたデータを取得
-    const serverData: Data = { id: 1, value: 'initial' };
-    setData(serverData);
-  }, []);
-
-  // 非同期フェッチ
-  useEffect(() => {
-    const fetchData = async () => {
-      const response = await fetch('/api/data');
-      const json: Data = await response.json();
-      // ref に保持しておく
-      pendingDataRef.current = json;
-    };
+    async function fetchData() {
+      const res = await fetch('/api/data');
+      const json: Data = await res.json();
+      setData(json);          // state 更新
+      dataRef.current = json; // ref も更新
+    }
     fetchData();
   }, []);
 
-  // 子コンポーネントに ref を渡す
+  // ref を子へ渡す
   return (
     <div>
       <h1>Parent Component</h1>
-      <Child initialData={data} pendingDataRef={pendingDataRef} />
+      <Child dataRef={dataRef} />
     </div>
   );
 };
@@ -82,7 +76,7 @@ const Parent: React.FC = () => {
 export default Parent;
 ```
 
-### 2. 子コンポーネント（`Child.tsx`）
+### ② 子コンポーネント（TypeScript）
 
 ```tsx
 import React, { useState, useEffect } from 'react';
@@ -90,34 +84,30 @@ import React, { useState, useEffect } from 'react';
 type Data = { id: number; value: string };
 
 interface ChildProps {
-  initialData: Data | null;
-  pendingDataRef: React.MutableRefObject<Data | null>;
+  dataRef: React.MutableRefObject<Data | null>;
 }
 
-const Child: React.FC<ChildProps> = ({ initialData, pendingDataRef }) => {
-  const [localData, setLocalData] = useState<Data | null>(initialData);
+const Child: React.FC<ChildProps> = ({ dataRef }) => {
+  const [processed, setProcessed] = useState<string>('');
 
-  // 子のマウント時に初期化処理
+  // 子は ref を直接参照し、useEffect は一度だけ実行
   useEffect(() => {
-    // 例: ローカルストレージから値を取得
-    const stored = localStorage.getItem('childData');
-    if (stored) {
-      setLocalData(JSON.parse(stored));
-    }
-  }, []);
+    const currentData = dataRef.current;
+    if (!currentData) return;
 
-  // 親から渡された遅延データがある場合、子の state を上書きしないように統合
-  useEffect(() => {
-    if (pendingDataRef.current && !localData) {
-      // 子がまだ localData を持っていない場合だけ更新
-      setLocalData(pendingDataRef.current);
+    // データ加工（例: 大文字化）
+    const newProcessed = currentData.value.toUpperCase();
+
+    // 親の最新データと照合し、差分があれば state を更新
+    if (newProcessed !== processed) {
+      setProcessed(newProcessed);
     }
-  }, [pendingDataRef.current, localData]);
+  }, []); // 依存配列は空
 
   return (
     <div>
       <h2>Child Component</h2>
-      <pre>{JSON.stringify(localData, null, 2)}</pre>
+      <p>Processed Value: {processed}</p>
     </div>
   );
 };
@@ -125,24 +115,36 @@ const Child: React.FC<ChildProps> = ({ initialData, pendingDataRef }) => {
 export default Child;
 ```
 
-### 3. サーバー側のデータ生成（Python スクリプト例）
+### ③ サーバー側（Python）: 初期データ生成例
 
 ```python
-# generate_data.py
+# server.py
 import json
+from flask import Flask, jsonify
 
-def main():
-    # サーバーサイドで生成する初期データ
-    data = {"id": 1, "value": "server-rendered"}
-    with open("public/serverData.json", "w") as f:
-        json.dump(data, f)
+app = Flask(__name__)
+
+@app.route('/api/data')
+def get_data():
+    # ここで DB から取得したデータを返す
+    data = {"id": 1, "value": "initial data"}
+    return jsonify(data)
 
 if __name__ == "__main__":
-    main()
+    app.run(debug=True)
 ```
 
-このスクリプトはビルド時に実行し、`public/serverData.json` に初期データを書き込みます。  
-React アプリ側では `fetch('/serverData.json')`
+> **コメント**  
+> - `get_data` はクライアント側でフェッチされるエンドポイントです。  
+> - SSR 時に同じデータを取得し、`props` として渡す想定です。
+
+## ハマりやすい注意点
+
+| 項目 | 注意点 | 対策 |
+|------|--------|------|
+| **ref の初期化** | SSR で渡したデータを `ref.current` に設定し忘れると、子は `null` を参照してしまう。 | 親の `useEffect` 直前に `dataRef.current = data;` を設定する。 |
+| **依存配列** | `useEffect` に `dataRef.current` を入れると、ref の変更で再実行されず、古い値を使い続ける。 | 依存配列は空にし、ref を直接参照する。 |
+| **非同期フェッチの競合** | 親が複数回フェッチを行うと、子が古いフェッチ結果で上書きされる。 | フェッチ時に `AbortController
 
 ---
 
