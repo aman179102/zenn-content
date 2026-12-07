@@ -7,161 +7,165 @@ published: true
 ---
 
 ## 背景と課題
-近年、LLM（Large Language Model）を活用したデータ生成は多くの業務で不可欠になっています。  
-しかし、実際にプロダクションで運用する際には以下のような課題が頻繁に発生します。
 
-| 課題 | 具体例 |
-|------|--------|
-| **JSON構造化出力の不確実性** | モデルが期待通りにJSONを返さない、あるいは構文エラーが発生する。 |
-| **レートリミット** | 複数プロバイダーを利用しても、APIキーのレートリミットに引っかかるとサービス停止。 |
-| **フォールバックの不備** | 1つのプロバイダーが失敗した際に、別プロバイダーへ自動で切り替わらない。 |
-| **データ整合性** | 生成されたJSONがスキーマに合致しない場合、後続処理でエラーになる。 |
+近年、OpenAI GPT‑4 などの大型言語モデル（LLM）が多様な業務で活用されています。  
+しかし、実際に「JSON構造化出力」を得る際に直面する主な課題は次の通りです。
 
-これらを解決するために、**JSONスキーマ検証**、**レートリミットバックオフ**、**決定的フォールバック**を組み合わせたパイプライン設計が求められます。
+| 課題 | 具体例 | 影響 |
+|------|--------|------|
+| **出力形式の揺らぎ** | プロンプトに対して「JSON」と指示しても、モデルが自由にテキストを書き込むケース | データパイプラインが壊れる |
+| **レートリミット** | 複数リクエストを連続で送ると API が 429 を返す | 連続処理が止まる |
+| **プロバイダー間の差異** | OpenAI と Anthropic で同じプロンプトを送ってもフォーマットが異なる | フォールバックが難しい |
+| **エラー時の再試行** | 失敗時に単純にリトライすると同じエラーが繰り返される | 無駄な API コールが増える |
+
+これらを解決するために、**JSON スキーマ検証**、**レートリミットに対するバックオフ**、そして **決定的なフォールバック** を組み合わせたパイプライン設計が必要です。
+
+---
 
 ## 解決アーキテクチャ
-以下のような構成で、LLMから確実にJSONを取得し、障害時に安全にフォールバックできるようにします。
+
+以下の図は、典型的なマルチプロバイダー LLM パイプラインの構成です。
 
 ```
-┌───────────────────────┐
-│ ① プロバイダーリスト   │
-│   - OpenAI GPT-4o      │
-│   - Anthropic Claude   │
-│   - Azure OpenAI       │
-└─────────────┬─────────┘
-              │
-              ▼
-┌───────────────────────┐
-│ ② リクエストマネージャ │
-│   - レートリミット検知 │
-│   - バックオフロジック │
-│   - フォールバック順序 │
-└─────────────┬─────────┘
-              │
-              ▼
-┌───────────────────────┐
-│ ③ LLM呼び出しモジュール │
-│   - JSONスキーマ検証   │
-│   - 失敗時に次プロバイダーへ │
-└─────────────┬─────────┘
-              │
-              ▼
-┌───────────────────────┐
-│ ④ 結果出力（JSON）     │
-└───────────────────────┘
+┌─────────────────────┐
+│ ① プロンプト生成     │
+└───────┬──────────────┘
+        │
+┌───────▼──────────────┐
+│ ② LLM 呼び出し (OpenAI) │
+│     ├─ 429 → ②b      │
+│     └─ 失敗 → ③      │
+└───────┬──────────────┘
+        │
+┌───────▼──────────────┐
+│ ②b LLM 呼び出し (Anthropic) │
+│     ├─ 429 → ②c      │
+│     └─ 失敗 → ③      │
+└───────┬──────────────┘
+        │
+┌───────▼──────────────┐
+│ ②c LLM 呼び出し (Claude) │
+│     └─ 失敗 → ③      │
+└───────┬──────────────┘
+        │
+┌───────▼──────────────┐
+│ ③ JSON スキーマ検証  │
+│     ├─ 合格 → ④      │
+│     └─ 不合格 → ⑤      │
+└───────┬──────────────┘
+        │
+┌───────▼──────────────┐
+│ ④ 成功レスポンス返却 │
+└──────────────────────┘
 ```
 
-### 主なポイント
-1. **JSON Schema Validation**  
-   - `pydantic`（Python）や`zod`（TypeScript）でスキーマを定義し、必ず検証を通過するようにします。  
-2. **Rate‑Limit Backoff**  
-   - `Retry-After`ヘッダーを尊重し、指数バックオフで再試行します。  
-3. **Deterministic Fallback**  
-   - 失敗したプロバイダーを記録し、次回は別プロバイダーから開始。  
-   - 失敗回数が閾値を超えたら、全プロバイダーをスキップしてエラーを返す。  
+### 主要コンポーネント
+
+| コンポーネント | 役割 | 実装ポイント |
+|----------------|------|--------------|
+| **プロンプト生成** | 目的に合わせた JSON スキーマを埋め込む | スキーマを文字列化し、プロンプトに挿入 |
+| **マルチプロバイダー呼び出し** | 1 つのプロバイダーが失敗したら次へ | `asyncio` で並列化し、失敗時にフォールバック |
+| **レートリミット対策** | 429 エラー時に指数バックオフ | `asyncio.sleep` で遅延 |
+| **JSON スキーマ検証** | 受け取った文字列をスキーマに照合 | `jsonschema` ライブラリ |
+| **フォールバック** | 失敗時にデフォルト値を返却 | 予め定義したデフォルト JSON |
+
+---
 
 ## 実装コード
-以下では、Pythonで実装したサンプルを示します。  
-TypeScript版のフォールバックロジックも併せて紹介します。
 
-### 1. Python – LLM呼び出しとJSON検証
+### 1. Python: マルチプロバイダー呼び出しと JSON 検証
 
 ```python
-# lmm_pipeline.py
+import asyncio
 import json
-import time
 import httpx
-from typing import List, Dict, Any, Optional
-from pydantic import BaseModel, ValidationError
+from jsonschema import validate, ValidationError
 
-# ① JSON スキーマ定義
-class WeatherResponse(BaseModel):
-    city: str
-    temperature: float
-    condition: str
+# ① スキーマ定義
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "name": {"type": "string"},
+        "age": {"type": "integer"},
+        "email": {"type": "string", "format": "email"}
+    },
+    "required": ["name", "age", "email"]
+}
 
-# ② プロバイダー情報
-PROVIDERS = [
-    {"name": "openai", "endpoint": "https://api.openai.com/v1/chat/completions"},
-    {"name": "anthropic", "endpoint": "https://api.anthropic.com/v1/messages"},
-    {"name": "azure", "endpoint": "https://YOUR_AZURE_ENDPOINT.openai.azure.com/openai/deployments/your-deployment/chat/completions"},
-]
+# ② プロンプト生成
+def build_prompt(schema: dict) -> str:
+    return (
+        f"以下のJSON構造に従って回答してください。\n"
+        f"スキーマ: {json.dumps(schema)}\n"
+        "質問: 田中さんの情報を教えてください。"
+    )
 
-# ③ レートリミットバックオフ設定
-MAX_RETRIES = 5
-BACKOFF_FACTOR = 2.0
+# ③ LLM 呼び出し（OpenAI 例）
+async def call_openai(prompt: str) -> str:
+    async with httpx.AsyncClient() as client:
+        resp = await client.post(
+            "https://api.openai.com/v1/chat/completions",
+            headers={"Authorization": f"Bearer {OPENAI_KEY}"},
+            json={
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0,
+            },
+            timeout=30.0,
+        )
+        resp.raise_for_status()
+        return resp.json()["choices"][0]["message"]["content"]
 
-def call_provider(provider: Dict[str, str], prompt: str) -> Optional[str]:
-    """
-    指定プロバイダーへリクエストを送信し、JSON文字列を返す。
-    失敗時は None を返す。
-    """
-    headers = {"Content-Type": "application/json"}
-    if provider["name"] == "openai":
-        headers["Authorization"] = f"Bearer {OPENAI_API_KEY}"
-    elif provider["name"] == "anthropic":
-        headers["x-api-key"] = ANTHROPIC_API_KEY
-    elif provider["name"] == "azure":
-        headers["api-key"] = AZURE_API_KEY
-
-    payload = {
-        "model": "gpt-4o-mini",
-        "messages": [{"role": "user", "content": prompt}],
-        "response_format": {"type": "json_object"},
-    }
-
-    for attempt in range(1, MAX_RETRIES + 1):
+# ④ フォールバックロジック
+async def fetch_with_fallback(prompt: str) -> dict:
+    providers = [call_openai, call_anthropic, call_claude]  # 省略
+    backoff = 1.0
+    for provider in providers:
         try:
-            resp = httpx.post(provider["endpoint"], headers=headers, json=payload, timeout=30.0)
-            if resp.status_code == 429:  # Rate limit
-                wait = int(resp.headers.get("Retry-After", 1)) * (BACKOFF_FACTOR ** attempt)
-                print(f"[{provider['name']}] Rate limit hit. Backing off for {wait}s.")
-                time.sleep(wait)
-                continue
-            resp.raise_for_status()
-            return resp.json()["choices"][0]["message"]["content"]
-        except httpx.HTTPError as e:
-            print(f"[{provider['name']}] Error: {e}. Attempt {attempt}/{MAX_RETRIES}.")
-            time.sleep(BACKOFF_FACTOR ** attempt)
-    return None
-
-def get_weather(prompt: str) -> WeatherResponse:
-    """
-    複数プロバイダーを順に試し、JSONを検証して返す。
-    """
-    for provider in PROVIDERS:
-        raw = call_provider(provider, prompt)
-        if raw is None:
-            continue
-        try:
+            raw = await provider(prompt)
+            # ⑤ JSON 検証
             data = json.loads(raw)
-            return WeatherResponse(**data)  # スキーマ検証
-        except (json.JSONDecodeError, ValidationError) as e:
-            print(f"[{provider['name']}] Validation failed: {e}")
+            validate(instance=data, schema=SCHEMA)
+            return data
+        except (httpx.HTTPStatusError, ValidationError, json.JSONDecodeError) as e:
+            # 429 なら指数バックオフ
+            if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 429:
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 32)
+                continue
+            # それ以外は次のプロバイダーへ
             continue
-    raise RuntimeError("All providers failed to return valid JSON.")
+    # ⑥ すべて失敗したらデフォルト
+    return {"name": "Unknown", "age": 0, "email": "unknown@example.com"}
 
-# ④ 実行例
+# ⑦ 実行
+async def main():
+    prompt = build_prompt(SCHEMA)
+    result = await fetch_with_fallback(prompt)
+    print("✅ 成功:", result)
+
 if __name__ == "__main__":
-    prompt = "東京の今日の天気をJSONで返してください。"
-    try:
-        result = get_weather(prompt)
-        print("✅ 取得成功:", result.json())
-    except Exception as e:
-        print("❌ 失敗:", e)
+    asyncio.run(main())
 ```
 
-**ポイント解説**
+> **ポイント**  
+> * `jsonschema.validate` でスキーマ検証を行い、失敗した場合はフォールバック。  
+> * `httpx.HTTPStatusError` で 429 を検知し、指数バックオフを実装。  
+> * すべてのプロバイダーが失敗した場合はデフォルト値を返却。
 
-- `response_format` を `json_object` に設定し、モデル側でJSON形式を返すように指示。  
-- `pydantic` の `WeatherResponse` でスキーマを定義し、JSONの整合性を保証。  
-- `Retry-After` ヘッダーを尊重し、指数バックオフで再試行。  
-- 失敗したプロバイダーはスキップし、次のプロバイダーへ。  
+### 2. TypeScript: レートリミット対策とフォールバック
 
-### 2. TypeScript – フォールバックロジック（フロントエンド向け）
+```ts
+import fetch from 'node-fetch';
+import Ajv from 'ajv';
 
-```typescript
-//
+const ajv = new Ajv();
+const schema = {
+  type: 'object',
+  properties: {
+    name: { type: 'string' },
+    age: { type: 'integer' },
+    email: { type: 'string', format
 
 ---
 
