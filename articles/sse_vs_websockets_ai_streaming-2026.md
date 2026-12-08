@@ -1,5 +1,5 @@
 ---
-title: "AIストリーミングUIでSSEとWebSocketを使い分ける方法と再接続戦略"
+title: "AIストリーミングUIにおけるSSEとWebSocketの使い分けと再接続戦略"
 emoji: "🔌"
 type: "tech"
 topics: ["typescript", "websocket", "sse", "fastapi", "ai"]
@@ -8,157 +8,140 @@ published: true
 
 ## 背景と課題
 
-近年、音声認識やテキスト生成といったAIサービスがブラウザ上でリアルタイムに結果を返すケースが増えてきました。  
-その際に重要になるのは **低レイテンシ** と **安定した再接続** です。  
-サーバー側は **Server‑Sent Events (SSE)** か **WebSocket** を選択することが多いですが、どちらを使うべきかはケースバイケースです。
+近年、AI音声合成やテキスト生成をブラウザ上でリアルタイムに表示するアプリケーションが増えてきました。  
+サーバーからクライアントへ一方向にデータを流すだけなら **Server‑Sent Events (SSE)** がシンプルで十分ですが、双方向通信や低レイテンシが要求されるケースでは **WebSocket** が主流です。  
 
-| 特徴 | SSE | WebSocket |
+しかし、実際に選択する際に直面する課題は以下の通りです。
+
+| 課題 | SSE | WebSocket |
 |------|-----|-----------|
-| 接続確立 | HTTP/1.1 で簡易 | TCP/TLS でフルダイレクト |
-| データ形式 | 文字列 (EventSource) | バイナリ/文字列 |
-| 双方向 | なし | あり |
-| フロー制御 | なし (backpressure 低い) | あり (FlowControl) |
-| 再接続 | 自動 (EventSource) | 手動 (クライアント実装) |
+| **接続確立のオーバーヘッド** | HTTP/1.1 で確立 → 低負荷 | TCP/TLS で確立 → 高負荷 |
+| **バックプレッシャー** | ブラウザ側で自動制御 | アプリ側で実装が必要 |
+| **再接続戦略** | ブラウザが自動再接続 | 失敗時に自前で実装 |
+| **双方向通信** | できない | 可能 |
 
-- **AI音声ストリーミング** では、サーバーは音声データを連続で送る必要があります。  
-- **AIテキスト生成** では、文字列を1文字ずつ送ることが多く、**backpressure** を考慮した実装が求められます。  
-- ネットワークが不安定な環境では **exponential backoff** を使った再接続戦略が不可欠です。
+AIストリーミングUIでは「音声データをリアルタイムに再生しつつ、テキストを逐次表示」するという「一方向＋双方向」の要件が多く、SSE と WebSocket をどのように組み合わせるかが鍵となります。
 
 ## 解決アーキテクチャ
 
-### 1. 使い分けの原則
+### 1. 役割分担
 
-| シナリオ | 推奨プロトコル | 理由 |
-|----------|----------------|------|
-| 単方向のテキスト/音声ストリーム | SSE | 簡易実装、ブラウザ自動再接続 |
-| 双方向の対話型AI | WebSocket | クライアントからの入力が必要 |
-| 大容量バイナリデータ | WebSocket | バイナリフロー制御が可能 |
-| ネットワークが不安定 | SSE + カスタム再接続 | EventSource の自動再接続が便利 |
+| コンポーネント | 役割 |
+|----------------|------|
+| **SSE エンドポイント** | テキスト生成結果を逐次送信（単方向） |
+| **WebSocket エンドポイント** | 音声データのストリーミング、コントロールメッセージ（再生/停止） |
+| **クライアント** | SSE でテキストを受信し、WebSocket で音声を再生 |
 
-### 2. 再接続戦略
+- **SSE** は「テキストのみ」を扱うため、HTTP のヘッダーをそのまま利用でき、サーバー側の実装が簡単です。  
+- **WebSocket** は音声データをバイナリで送るため、レイテンシが低く、再生制御も容易です。
 
-- **SSE**  
-  - `EventSource` は自動再接続をサポートしますが、再接続間隔はブラウザに依存します。  
-  - `retry` イベントで再接続間隔を制御し、**exponential backoff** を実装します。  
-- **WebSocket**  
-  - `onclose` で再接続をトリガー。  
-  - `setTimeout` を使い、指数関数的に増加する遅延を導入。  
-  - 最大再接続回数を設定し、失敗時は UI に通知。
+### 2. バックプレッシャー制御
 
-### 3. Backpressure の対策
+- SSE はブラウザが自動で **backpressure** を検知し、`EventSource` の `onerror` を通じて通知します。  
+- WebSocket では `socket.bufferedAmount` を監視し、バッファが一定サイズを超えたら `pause` を送信してサーバー側にフロー制御を要求します。
 
-- **SSE** はサーバー側で `flush` を頻繁に呼び出すことで、クライアント側のバッファを確実に空にします。  
-- **WebSocket** では `socket.bufferedAmount` を監視し、一定サイズを超えたら送信を一時停止します。
+### 3. 再接続戦略（Exponential Backoff）
+
+- SSE はブラウザが自動再接続しますが、失敗時に `retry` 属性を動的に変更し、**exponential backoff** を実装します。  
+- WebSocket は `onclose` で再接続を試み、失敗時は `setTimeout` で指数関数的に待機時間を増やします。  
+- さらに、**Jitter**（ランダム化）を加えることで、複数クライアントが同時に再接続することを防ぎます。
 
 ## 実装コード
 
-### 1. SSE で AI テキスト生成を受信（Python + FastAPI）
+### 1. SSE エンドポイント（Python + FastAPI）
 
 ```python
-# server.py
+# server/sse.py
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 import asyncio
+import json
 
 app = FastAPI()
 
 async def event_generator():
-    # 例: 1文字ずつ送信
-    for ch in "こんにちは、AIです。":
-        yield f"data: {ch}\n\n"
-        await asyncio.sleep(0.1)  # backpressure をシミュレート
+    """テキスト生成を逐次送信するジェネレータ"""
+    for i in range(10):
+        # ここで実際のAIモデルからテキストを取得
+        chunk = f"Chunk {i}"
+        data = json.dumps({"text": chunk})
+        # SSE フォーマット: data: <payload>\n\n
+        yield f"data: {data}\n\n"
+        await asyncio.sleep(0.5)  # 生成間隔
 
-@app.get("/stream")
-async def stream(request: Request):
-    # SSE ヘッダーを設定
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+@app.get("/sse")
+async def sse_endpoint(request: Request):
+    """SSE エンドポイント"""
+    async def streamer():
+        async for event in event_generator():
+            # クライアントが切断したら停止
+            if await request.is_disconnected():
+                break
+            yield event
+    return StreamingResponse(
+        streamer(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache"},
+    )
 ```
 
-```html
-<!-- client.html -->
-<script>
-  const es = new EventSource('/stream');
-  es.addEventListener('message', e => {
-    document.body.innerText += e.data; // 文字列をリアルタイムで表示
-  });
+> **ポイント**  
+> - `StreamingResponse` を使うことで、非同期にデータを流せます。  
+> - `request.is_disconnected()` でクライアント切断を検知し、不要な処理を止めます。
 
-  // 再接続間隔を制御
-  es.addEventListener('retry', e => {
-    const delay = Math.min(10000, 1000 * Math.pow(2, e.data)); // 2^n ms
-    es.close();
-    setTimeout(() => es = new EventSource('/stream'), delay);
-  });
-</script>
-```
-
-### 2. WebSocket で AI 音声ストリーミング（TypeScript + Node.js）
+### 2. WebSocket エンドポイント（TypeScript + NestJS）
 
 ```ts
-// server.ts
-import { WebSocketServer } from 'ws';
-import { Readable } from 'stream';
+// src/websocket/websocket.gateway.ts
+import {
+  WebSocketGateway,
+  WebSocketServer,
+  SubscribeMessage,
+  OnGatewayConnection,
+  OnGatewayDisconnect,
+} from '@nestjs/websockets';
+import { Server, Socket } from 'socket.io';
 
-const wss = new WebSocketServer({ port: 8080 });
+@WebSocketGateway({ namespace: '/audio' })
+export class AudioGateway implements OnGatewayConnection, OnGatewayDisconnect {
+  @WebSocketServer()
+  server: Server;
 
-wss.on('connection', ws => {
-  // 例: バイナリ音声データをストリームで送信
-  const audioStream = Readable.from(Buffer.from([0x00, 0x01, 0x02, 0x03])); // 省略
+  // 接続時にバッファサイズを初期化
+  afterInit(server: Server) {
+    console.log('WebSocket server initialized');
+  }
 
-  audioStream.on('data', chunk => {
-    if (ws.readyState === ws.OPEN) {
-      ws.send(chunk, { binary: true });
-    }
-  });
+  handleConnection(client: Socket) {
+    console.log(`Client connected: ${client.id}`);
+    // バッファ監視用のタイマー
+    const interval = setInterval(() => {
+      const buffered = client.conn.bufferedAmount;
+      if (buffered > 1e6) { // 1MB 超えたら pause
+        client.emit('pause');
+      } else {
+        client.emit('resume');
+      }
+    }, 500);
+    client.data['bufferMonitor'] = interval;
+  }
 
-  // backpressure を監視
-  ws.on('drain', () => {
-    console.log('Client ready for more data');
-  });
+  handleDisconnect(client: Socket) {
+    console.log(`Client disconnected: ${client.id}`);
+    clearInterval(client.data['bufferMonitor']);
+  }
 
-  ws.on('close', () => console.log('Connection closed'));
-});
-```
-
-```ts
-// client.ts
-import WebSocket from 'ws';
-
-let ws: WebSocket | null = null;
-let reconnectAttempts = 0;
-
-function connect() {
-  ws = new WebSocket('ws://localhost:8080');
-
-  ws.on('open', () => {
-    console.log('Connected');
-    reconnectAttempts = 0;
-  });
-
-  ws.on('message', (data: Buffer) => {
-    // バイナリ音声データを再生
-    // 例: AudioContext で再生
-  });
-
-  ws.on('close', () => {
-    console.log('Connection closed, retrying...');
-    const delay = Math.min(10000, 1000 * Math.pow(2, reconnectAttempts));
-    reconnectAttempts++;
-    setTimeout(connect, delay);
-  });
-
-  ws.on('error', err => console.error('WS error:', err));
+  @SubscribeMessage('audio')
+  async handleAudio(client: Socket, payload: any) {
+    // payload は音声データのバイナリ
+    client.emit('audio', payload);
+  }
 }
-
-connect();
 ```
 
-## ハマりやすい注意点
-
-| 項目 | 注意点 | 対策 |
-|------|--------|------|
-| **ブラウザ互換性** | SSE は IE でサポートされていない | ポリフィルを導入、または WebSocket を併用 |
-| **再接続の無限ループ** | `retry` イベントで無限に再接続すると UI がフリーズ | 最大再接続回数を設定し、失敗時はユーザーに通知 |
-| **Backpressure の見落とし** | SSE
+> **ポイント**  
+> - `bufferedAmount` で送信バッファを監視し、必要に応じて `pause`/`resume` をクライアントへ送ります。  
+> - `socket.io` を使うと自動で再接続が行われますが、失敗時に `reconnectionAttempts` を設定し
 
 ---
 
