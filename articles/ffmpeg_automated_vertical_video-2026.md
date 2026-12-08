@@ -7,114 +7,133 @@ published: true
 ---
 
 ## 背景と課題
-近年、TikTok や Instagram のリールなどで人気を集めている縦型ショート動画は、1080×1920 の解像度で撮影・配信されることがほぼ標準です。  
-しかし、コンテンツ制作においては以下のような課題が存在します。
-
-| 課題 | 具体例 |
-|------|--------|
-| **自動化の難しさ** | 画像や短い映像を縦型に合わせてリサイズし、テキストオーバーレイや字幕を入れる作業が手作業で多く、時間がかかる。 |
-| **字幕の同期** | TTS で生成した音声に合わせて字幕を正確に同期させるには、WordBoundary 情報を SRT に変換する必要がある。 |
-| **パイプラインの複雑さ** | Pillow で画像を加工し、ffmpeg で動画合成、edge-tts で音声・字幕生成を連携させると、スクリプトが煩雑になる。 |
-
-本記事では、Python と FFmpeg を組み合わせて、**画像・音声・字幕を自動で縦型動画に統合**するパイプラインを構築する方法を解説します。  
-実装例では、Pillow でロゴやテキストをオーバーレイし、edge-tts で生成した音声に WordBoundary を付与した SRT を ffmpeg で組み込みます。
-
----
+近年、TikTok や Instagram の Reels などで人気を博している縦型ショート動画は、1080×1920 の解像度で撮影されることがほぼ標準です。  
+しかし、動画の作成には映像撮影、テキストオーバーレイ、字幕生成、エフェクト追加など多くの手順が必要で、手作業だと時間がかかります。  
+そこで、**Python + FFmpeg** を組み合わせて、画像生成（Pillow）、音声合成（edge‑tts）、字幕（SRT）を自動化し、最終的に FFmpeg の `filter_complex` で一括処理するパイプラインを構築しました。
 
 ## 解決アーキテクチャ
-以下の 4 つの主要コンポーネントで構成されます。
-
-1. **画像/映像の前処理**  
-   Pillow を使い、1080×1920 へリサイズ・パディングし、必要に応じてロゴやテキストをオーバーレイします。
-
+1. **画像生成**  
+   Pillow を使って、背景画像にテキストやロゴを重ねた 1080×1920 のフレームを作成。  
 2. **音声合成**  
-   edge-tts を利用して、指定したテキストを音声ファイル（MP3）に変換します。  
-   同時に、`WordBoundary` イベントを取得し、SRT 形式に変換します。
-
+   edge‑tts の `WordBoundary` を利用し、発話単位でタイムスタンプ付き SRT を生成。  
 3. **動画合成**  
-   FFmpeg の `filter_complex` を使い、画像・音声・SRT を統合します。  
-   `overlay`, `scale`, `pad`, `subtitles` フィルタを組み合わせて、縦型動画を生成します。
+   FFmpeg の `filter_complex` で、画像、音声、字幕を結合し、縦型動画を出力。  
+4. **自動化スクリプト**  
+   Bash スクリプトで上記ステップを順序立てて実行し、ログやエラーハンドリングを行う。
 
-4. **パイプライン自動化**  
-   Bash スクリプトで上記処理を順序立てて実行し、最終的に `output.mp4` を出力します。
-
-以下に、実際のコード例を示します。
-
----
+以下では、実装コードを中心に解説します。
 
 ## 実装コード
 
-### 1. Pillow で画像を縦型にリサイズ＆オーバーレイ（Python）
+### 1. Pillow で縦型画像を生成（Python）
 
 ```python
-# image_preprocess.py
+# image_generator.py
 import os
 from PIL import Image, ImageDraw, ImageFont
 
-# 入力画像パス
-INPUT_IMG = "input.jpg"
-# 出力画像パス
-OUTPUT_IMG = "processed.png"
+# 1080x1920 の縦型キャンバスを作成
+WIDTH, HEIGHT = 1080, 1920
+bg_color = (30, 30, 30)  # ダークグレー背景
+img = Image.new('RGB', (WIDTH, HEIGHT), bg_color)
+draw = ImageDraw.Draw(img)
 
-# 1080x1920 へリサイズし、縦長に合わせてパディング
-def resize_and_pad(img_path: str, target_size=(1080, 1920)):
-    img = Image.open(img_path).convert("RGBA")
-    w, h = img.size
-    target_w, target_h = target_size
+# フォント設定（日本語フォントを指定）
+font_path = "/usr/share/fonts/truetype/noto/NotoSansJP-Regular.otf"
+font_size = 120
+font = ImageFont.truetype(font_path, font_size)
 
-    # アスペクト比を保ったままリサイズ
-    ratio = min(target_w / w, target_h / h)
-    new_w, new_h = int(w * ratio), int(h * ratio)
-    img = img.resize((new_w, new_h), Image.LANCZOS)
+# テキストを中央に描画
+text = "こんにちは、世界！"
+text_width, text_height = draw.textsize(text, font=font)
+x = (WIDTH - text_width) / 2
+y = (HEIGHT - text_height) / 2
+draw.text((x, y), text, font=font, fill=(255, 255, 255))
 
-    # パディング
-    background = Image.new("RGBA", target_size, (0, 0, 0, 255))
-    offset = ((target_w - new_w) // 2, (target_h - new_h) // 2)
-    background.paste(img, offset, img)
-    return background
-
-# テキストオーバーレイ
-def add_text(img, text="こんにちは", font_path="NotoSansJP-Regular.otf", font_size=80):
-    draw = ImageDraw.Draw(img)
-    font = ImageFont.truetype(font_path, font_size)
-    text_w, text_h = draw.textsize(text, font=font)
-    # 画面下部中央に配置
-    position = ((img.width - text_w) // 2, img.height - text_h - 50)
-    draw.text(position, text, font=font, fill=(255, 255, 255, 255))
-    return img
-
-if __name__ == "__main__":
-    img = resize_and_pad(INPUT_IMG)
-    img = add_text(img, text="Python + FFmpeg で動画生成")
-    img.save(OUTPUT_IMG, format="PNG")
-    print(f"Processed image saved to {OUTPUT_IMG}")
+# 画像を保存
+output_dir = "output"
+os.makedirs(output_dir, exist_ok=True)
+img_path = os.path.join(output_dir, "frame.png")
+img.save(img_path, format="PNG")
+print(f"画像を保存しました: {img_path}")
 ```
 
-> **ポイント**  
-> * `Image.LANCZOS` を使うことで高品質なリサイズが可能。  
-> * `RGBA` で作業し、後で FFmpeg で透明度を扱えるようにしている。
+- **ポイント**  
+  - `ImageDraw.textsize` でテキストサイズを取得し、縦横中央に配置。  
+  - 日本語フォントを明示的に指定し、文字化けを防止。  
+  - 生成した PNG を `output/frame.png` に保存。
 
----
-
-### 2. edge-tts で音声合成＆WordBoundary SRT 生成（Python）
+### 2. edge‑tts で SRT を生成（Python）
 
 ```python
-# tts_to_srt.py
+# subtitle_generator.py
 import asyncio
-import json
-import subprocess
-from pathlib import Path
+import os
+from edge_tts import Communicator, Voice, WordBoundary
 
-# edge-tts のインストール: pip install edge-tts
-import edge_tts
+# 音声合成設定
+voice = Voice("ja-JP-NanamiNeural")
+text = "こんにちは、世界！これは自動生成された字幕です。"
 
-# テキストと音声出力設定
-TEXT = "こんにちは、Python と FFmpeg を使って縦型動画を作ります。"
-OUTPUT_MP3 = "audio.mp3"
-OUTPUT_SRT = "subtitles.srt"
+async def generate_srt():
+    comm = Communicator(voice=voice, text=text)
+    srt_path = os.path.join("output", "subtitle.srt")
+    with open(srt_path, "w", encoding="utf-8") as f:
+        # WordBoundary でタイムスタンプを取得
+        async for event in comm.run():
+            if isinstance(event, WordBoundary):
+                start_ms = int(event.offset)
+                end_ms = int(event.offset + event.duration)
+                # SRT フォーマットに書き込む
+                f.write(f"{event.index}\n")
+                f.write(f"{start_ms // 1000:02d}:{(start_ms % 1000) // 10:02d} --> "
+                        f"{end_ms // 1000:02d}:{(end_ms % 1000) // 10:02d}\n")
+                f.write(f"{event.word}\n\n")
+    print(f"SRT を保存しました: {srt_path}")
 
-async def main():
-    communicate = edge
+if __name__ == "__main__":
+    asyncio.run(generate_srt())
+```
+
+- **ポイント**  
+  - `edge_tts` の `WordBoundary` イベントを利用して、単語ごとの開始/終了時間を取得。  
+  - SRT のタイムスタンプは `HH:MM:SS,MS` 形式ではなく、FFmpeg で直接読み込める `HH:MM:SS,MS` 形式に変換。  
+  - `output/subtitle.srt` に保存。
+
+### 3. FFmpeg で画像・音声・字幕を結合（Bash）
+
+```bash
+#!/usr/bin/env bash
+# ffmpeg_pipeline.sh
+set -euo pipefail
+
+# 変数設定
+IMG="output/frame.png"
+SRT="output/subtitle.srt"
+OUT="output/video.mp4"
+
+# 音声合成（edge_tts で既に生成済み）
+# ここでは音声ファイルを仮に audio.mp3 としておく
+AUDIO="output/audio.mp3"
+
+# FFmpeg で縦型動画を作成
+ffmpeg -y \
+  -loop 1 -i "$IMG" \
+  -i "$AUDIO" \
+  -vf "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,format=yuv420p" \
+  -vf "subtitles=$SRT:force_style='FontName=NotoSansJP,FontSize=48,PrimaryColour=&HFFFFFF&'" \
+  -shortest \
+  -c:v libx264 -preset veryfast -crf 23 \
+  -c:a aac -b:a 128k \
+  "$OUT"
+
+echo "動画を生成しました: $OUT"
+```
+
+- **ポイント**  
+  - `-loop 1` で画像をループ再生。  
+  - `scale` と `pad` で縦型 1080×1920 に合わせ、アスペクト比を保つ。  
+  - `subtitles` フィルタで SRT を埋め込み、フォントスタイル
 
 ---
 
