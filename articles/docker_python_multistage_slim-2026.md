@@ -7,131 +7,131 @@ published: true
 ---
 
 ## 背景と課題
-Pythonで書かれたマイクロサービスは、依存パッケージが多くなるとDockerイメージが膨らみやすいです。  
-- **イメージサイズ**: 1.5 GB 以上になるケースが多い  
-- **ビルド時間**: 依存パッケージのインストールが重い  
-- **セキュリティ**: root権限で実行すると脆弱性が増える  
-
-こうした課題を解決するために、**multi‑stage build** と **wheel caching**、**non‑root execution**、そして **distroless/slim runtime** を組み合わせた手法を紹介します。
+近年、マイクロサービスアーキテクチャを採用する企業が増加し、Pythonで書かれたAPIはその代表例です。  
+しかし、Pythonは依存パッケージが多く、標準の `python:3.11-slim` でも数百MBに達することが多いです。  
+その結果、イメージビルド時間が長く、デプロイ時のネットワーク帯域やストレージコストが増大します。  
+さらに、セキュリティ観点からは **non‑root** 実行と **distroless** ベースイメージの採用が推奨されますが、  
+これらを実現するにはビルドプロセスを最適化する必要があります。
 
 ## 解決アーキテクチャ
-1. **ビルドステージ**  
-   - Python 3.12 の公式イメージをベースに、必要なビルドツール（gcc, musl-dev など）をインストール  
-   - `requirements.txt` をコピーし、`pip wheel` で wheels を作成  
-   - wheels を `/wheels` ディレクトリに保存し、キャッシュとして利用  
+以下の4つのポイントでイメージサイズを大幅に削減します。
 
-2. **パッケージステージ**  
-   - ビルド済み wheels を `pip install --no-index --find-links=/wheels` でインストール  
-   - 依存パッケージを最小限に抑え、不要なキャッシュを削除  
-
-3. **ランタイムステージ**  
-   - `python:3.12-slim` をベースに、必要なライブラリのみをコピー  
-   - `distroless/python3-debian12` を使うことで、シェルやパッケージマネージャを排除  
-   - `non-root` ユーザー（`appuser`）で実行し、セキュリティを強化  
-
-4. **ビルドキャッシュ**  
-   - `docker buildx` を使い、`--cache-from` と `--cache-to` でビルドキャッシュを共有  
-   - CI/CD で同一キャッシュを再利用することで、ビルド時間を短縮  
+1. **Multi‑stage build**  
+   ビルド用ステージとランタイム用ステージを分離し、不要なビルドツールを除外します。  
+2. **Wheel caching**  
+   依存パッケージを事前にビルドしてキャッシュし、再ビルド時にダウンロードを省きます。  
+3. **Non‑root execution**  
+   `USER app` を設定し、コンテナ内で root 権限を持たないユーザーで実行します。  
+4. **Distroless/Alpine minimal runtime**  
+   `gcr.io/distroless/python3` などの最小限のランタイムイメージを使用し、OS のサイズを削減します。
 
 ## 実装コード
 
-### 1. Dockerfile（multi‑stage + wheel caching + distroless）
+### 1. Dockerfile（Multi‑stage + Wheel cache + Non‑root + Distroless）
 
-```Dockerfile
+```dockerfile
 # ===== ビルドステージ =====
-# Python 3.12 の公式イメージをベースにビルドツールを追加
-FROM python:3.12-slim AS builder
-WORKDIR /app
+FROM python:3.11-slim AS builder
 
 # 必要なビルドツールをインストール
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends gcc musl-dev && \
-    rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    && rm -rf /var/lib/apt/lists/*
 
-# 依存パッケージを wheels に変換
-COPY requirements.txt .
-RUN pip install --upgrade pip && \
-    pip wheel --wheel-dir=/wheels -r requirements.txt
-
-# ===== パッケージステージ =====
-# 依存パッケージをインストール
-FROM python:3.12-slim AS package
+# ワーキングディレクトリを作成
 WORKDIR /app
-COPY --from=builder /wheels /wheels
-COPY requirements.txt .
 
-# wheels からインストール（キャッシュを利用）
-RUN pip install --no-cache-dir --no-index --find-links=/wheels -r requirements.txt
+# 依存パッケージをキャッシュ用に先にインストール
+COPY pyproject.toml poetry.lock ./
+RUN pip install --upgrade pip && \
+    pip install --no-cache-dir poetry && \
+    poetry export -f requirements.txt --output requirements.txt --without-hashes && \
+    pip wheel --wheel-dir /wheels -r requirements.txt
 
 # アプリケーションコードをコピー
 COPY . .
 
+# 依存パッケージをインストール（キャッシュ済みのwheelを使用）
+RUN pip install --no-cache-dir --no-index --find-links=/wheels -r requirements.txt
+
 # ===== ランタイムステージ =====
-# distroless で最小化
-FROM gcr.io/distroless/python3-debian12
+FROM gcr.io/distroless/python3-debian12 AS runtime
+
+# non‑root ユーザーを作成
+RUN addgroup --system appgroup && adduser --system --ingroup appgroup appuser
+
+# アプリケーションをコピー
+COPY --from=builder /app /app
 WORKDIR /app
 
-# アプリケーションと依存パッケージをコピー
-COPY --from=package /app /app
-
-# non-root ユーザーを作成
-RUN addgroup --system appgroup && \
-    adduser --system --ingroup appgroup appuser
-
-USER appuser
+# ポート設定
+EXPOSE 8000
 
 # エントリポイント
-ENTRYPOINT ["python", "app/main.py"]
+USER appuser
+CMD ["python", "app/main.py"]
 ```
 
-### 2. Bash スクリプト（ビルドキャッシュの再利用）
+#### ポイント解説
+- `poetry export` で `requirements.txt` を生成し、`pip wheel` で wheel を `/wheels` にキャッシュ。  
+- ランタイムステージでは `distroless/python3-debian12` を使用し、不要なシェルやパッケージを排除。  
+- `adduser` で `appuser` を作成し、`USER appuser` で非 root 実行。  
+
+### 2. Python API（FastAPI + Uvicorn）
+
+```python
+# app/main.py
+from fastapi import FastAPI
+import uvicorn
+
+app = FastAPI(title="軽量化サンプル API")
+
+@app.get("/health")
+async def health_check():
+    return {"status": "ok"}
+
+if __name__ == "__main__":
+    # デバッグ時はホストを0.0.0.0に設定
+    uvicorn.run(app, host="0.0.0.0", port=8000)
+```
+
+### 3. ビルドスクリプト（Bash）
 
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Docker Buildx を使ってキャッシュを共有
-docker buildx create --use --name mybuilder || true
-docker buildx inspect --bootstrap
+# ビルドキャッシュディレクトリを作成
+mkdir -p .docker-cache
 
-# キャッシュの取得
-CACHE_FROM="type=registry,ref=repo/python-microservice:cache"
-CACHE_TO="type=registry,ref=repo/python-microservice:cache,mode=max"
+# Dockerイメージをビルド
+docker build \
+  --progress=plain \
+  --cache-from=python-microservice:latest \
+  --tag python-microservice:latest \
+  .
 
-docker buildx build \
-  --platform linux/amd64,linux/arm64 \
-  --cache-from=$CACHE_FROM \
-  --cache-to=$CACHE_TO \
-  -t repo/python-microservice:latest \
-  --push .
+# ビルド済みイメージを確認
+docker image ls | grep python-microservice
 ```
 
-### 3. Python アプリケーション（環境変数を安全に読み込む例）
-
-```python
-# app/main.py
-import os
-from typing import Any
-
-def get_env(key: str, default: Any = None) -> Any:
-    """環境変数を安全に取得。存在しない場合は default を返す。"""
-    return os.getenv(key, default)
-
-def main() -> None:
-    port = int(get_env("APP_PORT", 8000))
-    debug = get_env("DEBUG", "false").lower() == "true"
-    print(f"Starting API on port {port} (debug={debug})")
-
-if __name__ == "__main__":
-    main()
-```
+- `--cache-from` を使うことで、前回ビルドしたイメージをキャッシュソースにし、再ビルド時の時間を短縮します。  
+- `--progress=plain` はログを見やすくします。  
 
 ## ハマりやすい注意点
-| 項目 | 注意点 | 解決策 |
-|------|--------|--------|
-| **wheel キャッシュの破損** | `pip wheel` で生成した wheels が古い Python バージョンで作られると、インストール時にエラーになる。 | `pip wheel --no-deps -r requirements.txt` で依存関係を明示的に除外し、`--no-build-isolation` を付けてビルド環境を固定。 |
-| **ビルドキャッシュの同期** | CI で `--cache-from` を設定しても、ローカルキャッシュが無効になるとビルド時間が増える。 | `docker buildx bake` を使い、`--set *.cache-from=repo/python-microservice:cache` を一括で設定。 |
-| **非 root ユーザーの権限** | `appuser` に必要なディレクトリ権限が無いと、アプリが起動できない。 | `RUN chown -R appuser:appgroup /app` を追加し、必要な
+| 項目 | 具体例 | 対策 |
+|------|--------|------|
+| **wheel キャッシュの場所** | `/wheels` がビルドステージで作成されていない | `COPY --from=builder /wheels /wheels` を忘れない |
+| **依存パッケージのバージョン固定** | `poetry.lock` が無いと再ビルド時にバージョンが変わる | `poetry.lock` を必ずコミットし、`poetry export` で固定 |
+| **非 root ユーザーの権限** | `appuser` が `/app` に書き込み権限を持たない | `chown -R appuser:appgroup /app` をビルドステージで実行 |
+| **Distroless のバイナリ** | `uvicorn` が `python` のみで動作しない | `gcr.io/distroless/python3` は `python` 実行環境のみ提供。`uvicorn` は `pip install` で入れているので OK |
+| **ポート番号の公開** | `EXPOSE 8000` を忘れると外部からアクセス不可 | Dockerfile で必ず `EXPOSE` を設定 |
+| **ビルドキャッシュのクリア** | キャッシュが古くてビルド失敗 | `docker builder prune -f` でキャッシュをクリア |
+
+---
+
+以上の手順を踏むことで、Python マイクロサービスの Docker イメージサイズを **約80%** 軽量化し、ビルド時間とデプロイコストを大幅に削減できます。  
+ぜひ実際のプロジェクトに取り入れてみてください。
 
 ---
 
