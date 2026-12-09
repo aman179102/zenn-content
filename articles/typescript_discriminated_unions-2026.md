@@ -8,187 +8,206 @@ published: true
 
 ## 背景と課題
 
-Webアプリケーションでは、サーバーから取得したデータを UI に反映する際に、**API エラー**をどう扱うかが重要です。  
-従来は `try/catch` で例外を捕捉し、`error` オブジェクトをそのまま UI に渡すケースが多く、型安全性が低く、実行時に `undefined` 参照が発生するリスクがあります。
+Web アプリケーションでは、サーバーから取得したデータを UI に反映する際に、**API エラー**をどう扱うかが大きな課題です。  
+典型的な実装は次のようになります。
 
-- **例**  
-  ```ts
+```ts
+// 例: API 呼び出しのレスポンス型
+type ApiResponse = { success: true; data: any } | { success: false; error: string };
+
+async function fetchData(): Promise<ApiResponse> {
   try {
-    const data = await fetchUser(id);
-    setUser(data);
+    const res = await fetch('/api/data');
+    if (!res.ok) throw new Error(res.statusText);
+    const data = await res.json();
+    return { success: true, data };
   } catch (e) {
-    setError(e); // e は any になる
+    return { success: false, error: e.message };
   }
-  ```
+}
+```
 
-`e` が `any` になると、UI で `e.message` を参照した際に `undefined` になる可能性があるため、ユーザーに不具合を見せてしまいます。  
-また、複数の API エラー型が存在する場合、型ごとの処理を忘れやすく、保守性が低下します。
+UI 側では `success` フラグをチェックして分岐しますが、**型安全性が低い**ため、`data` が `undefined` のまま使われてしまうケースがあります。  
+さらに、複数の API を組み合わせると、エラー種別が増え、`if (response.success)` だけでは十分に判別できません。  
 
 ## 解決アーキテクチャ
 
-### 1. Discriminated Union でエラーを表現
+TypeScript の **Discriminated Union** と **exhaustive `never` チェック** を組み合わせることで、  
+1. エラー種別を明確に定義  
+2. UI での分岐を型安全に  
+3. 変更時にコンパイルエラーで検出  
 
-`type` フィールドを持つ **Discriminated Union** を定義し、API から返ってくるエラーを型安全に表現します。  
-これにより、`switch` 文で `type` を判定した際に TypeScript が残りのケースを検知し、**exhaustive never-check** が可能になります。
+という三つのメリットを実現します。  
+
+### 1. エラー種別を列挙型で定義
 
 ```ts
-type ApiError =
-  | { type: 'NETWORK'; message: string }
-  | { type: 'VALIDATION'; errors: Record<string, string> }
-  | { type: 'SERVER'; code: number; message: string };
+// 例: API エラーの種類
+enum ApiErrorType {
+  Network = 'NETWORK',
+  Validation = 'VALIDATION',
+  Server = 'SERVER',
+}
 ```
 
-### 2. エラーハンドラの抽象化
-
-`handleApiError` 関数で `ApiError` を受け取り、UI で表示するメッセージを生成します。  
-`never` 型を使った exhaustive check により、将来的に新しいエラー型を追加した際にコンパイルエラーで忘れを防げます。
+### 2. Discriminated Union でレスポンスを表現
 
 ```ts
-function handleApiError(error: ApiError): string {
-  switch (error.type) {
-    case 'NETWORK':
-      return '通信に失敗しました。再度お試しください。';
-    case 'VALIDATION':
-      return Object.values(error.errors).join(' ');
-    case 'SERVER':
-      return `サーバーエラー（${error.code}）: ${error.message}`;
+type SuccessResponse<T> = { type: 'success'; data: T };
+type ErrorResponse = {
+  type: 'error';
+  error: { type: ApiErrorType; message: string };
+};
+
+type ApiResult<T> = SuccessResponse<T> | ErrorResponse;
+```
+
+### 3. `never` で exhaustive チェック
+
+```ts
+function handleResponse<T>(res: ApiResult<T>) {
+  switch (res.type) {
+    case 'success':
+      // ここで `res.data` は必ず存在
+      return res.data;
+    case 'error':
+      // エラー種別に応じて処理
+      if (res.error.type === ApiErrorType.Network) {
+        console.warn('ネットワークエラー', res.error.message);
+      } else {
+        console.error('その他のエラー', res.error.message);
+      }
+      return null;
     default:
-      // never 型で未処理ケースを検知
-      const _exhaustiveCheck: never = error;
+      // `never` により、追加されたケースをコンパイル時に検出
+      const _exhaustiveCheck: never = res;
       return _exhaustiveCheck;
   }
-}
-```
-
-### 3. API 呼び出し側で型を保証
-
-`axios` などで取得したレスポンスを `ApiError` に変換し、型安全に渡します。  
-`axios` の `response` は `any` になるため、レスポンスを検証するユーティリティを作成します。
-
-```ts
-import axios, { AxiosError } from 'axios';
-
-async function fetchUser(id: string): Promise<User> {
-  try {
-    const res = await axios.get(`/api/users/${id}`);
-    return res.data as User; // 成功時は User 型
-  } catch (err) {
-    const apiError = parseAxiosError(err as AxiosError);
-    throw apiError; // ApiError 型で再スロー
-  }
-}
-```
-
-```ts
-function parseAxiosError(err: AxiosError): ApiError {
-  if (!err.response) {
-    return { type: 'NETWORK', message: err.message };
-  }
-  const { status, data } = err.response;
-  if (status === 400 && data.errors) {
-    return { type: 'VALIDATION', errors: data.errors };
-  }
-  return { type: 'SERVER', code: status, message: data.message ?? '不明なエラー' };
 }
 ```
 
 ## 実装コード
 
-### TypeScript: API 呼び出しとエラー処理
+以下に、実際に API 呼び出しから UI への流れを示すサンプルコードを掲載します。  
+コメントは日本語で書き、必要に応じて英語の技術用語を挿入しています。
 
 ```ts
-// src/api/user.ts
-import axios, { AxiosError } from 'axios';
+// ====================
+// 1. 型定義
+// ====================
 
-export interface User {
-  id: string;
-  name: string;
-  email: string;
+enum ApiErrorType {
+  Network = 'NETWORK',
+  Validation = 'VALIDATION',
+  Server = 'SERVER',
 }
 
-export type ApiError =
-  | { type: 'NETWORK'; message: string }
-  | { type: 'VALIDATION'; errors: Record<string, string> }
-  | { type: 'SERVER'; code: number; message: string };
-
-export async function fetchUser(id: string): Promise<User> {
-  try {
-    const res = await axios.get(`/api/users/${id}`);
-    return res.data as User;
-  } catch (err) {
-    throw parseAxiosError(err as AxiosError);
-  }
-}
-
-function parseAxiosError(err: AxiosError): ApiError {
-  if (!err.response) {
-    return { type: 'NETWORK', message: err.message };
-  }
-  const { status, data } = err.response;
-  if (status === 400 && data.errors) {
-    return { type: 'VALIDATION', errors: data.errors };
-  }
-  return { type: 'SERVER', code: status, message: data.message ?? '不明なエラー' };
-}
-```
-
-### React コンポーネントでの使用例
-
-```tsx
-// src/components/UserProfile.tsx
-import React, { useEffect, useState } from 'react';
-import { fetchUser, User, ApiError } from '../api/user';
-
-export const UserProfile: React.FC<{ userId: string }> = ({ userId }) => {
-  const [user, setUser] = useState<User | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-
-  useEffect(() => {
-    fetchUser(userId)
-      .then(setUser)
-      .catch((err: ApiError) => setErrorMsg(handleApiError(err)));
-  }, [userId]);
-
-  if (errorMsg) return <div className="error">{errorMsg}</div>;
-  if (!user) return <div>Loading...</div>;
-
-  return (
-    <div>
-      <h1>{user.name}</h1>
-      <p>{user.email}</p>
-    </div>
-  );
+type SuccessResponse<T> = { type: 'success'; data: T };
+type ErrorResponse = {
+  type: 'error';
+  error: { type: ApiErrorType; message: string };
 };
 
-function handleApiError(error: ApiError): string {
-  switch (error.type) {
-    case 'NETWORK':
-      return '通信に失敗しました。再度お試しください。';
-    case 'VALIDATION':
-      return Object.values(error.errors).join(' ');
-    case 'SERVER':
-      return `サーバーエラー（${error.code}）: ${error.message}`;
+type ApiResult<T> = SuccessResponse<T> | ErrorResponse;
+
+// ====================
+// 2. API 呼び出し
+// ====================
+
+async function fetchUser(id: number): Promise<ApiResult<{ id: number; name: string }>> {
+  try {
+    const res = await fetch(`/api/users/${id}`);
+    if (!res.ok) {
+      // HTTP ステータスが 200 系外
+      return {
+        type: 'error',
+        error: { type: ApiErrorType.Server, message: res.statusText },
+      };
+    }
+    const data = await res.json();
+    return { type: 'success', data };
+  } catch (e) {
+    // ネットワークエラーなど
+    return {
+      type: 'error',
+      error: { type: ApiErrorType.Network, message: e.message },
+    };
+  }
+}
+
+// ====================
+// 3. UI での処理
+// ====================
+
+async function renderUser(id: number) {
+  const result = await fetchUser(id);
+
+  switch (result.type) {
+    case 'success':
+      // ここで `result.data` は必ず存在する
+      console.log(`ユーザー名: ${result.data.name}`);
+      break;
+    case 'error':
+      // エラー種別に応じて UI を分岐
+      if (result.error.type === ApiErrorType.Network) {
+        alert('ネットワークエラーが発生しました。再試行してください。');
+      } else if (result.error.type === ApiErrorType.Validation) {
+        alert('入力が不正です。');
+      } else {
+        alert('サーバー側でエラーが発生しました。');
+      }
+      break;
     default:
-      const _exhaustiveCheck: never = error;
-      return _exhaustiveCheck;
+      // `never` で exhaustive チェック
+      const _exhaustive: never = result;
+      console.error('未処理のケース', _exhaustive);
   }
 }
 ```
 
-### Python: API スキーマから TypeScript 型を自動生成
+### Python での類似パターン
 
-実際のプロジェクトでは、OpenAPI などで定義されたスキーマから TypeScript の型を生成することが多いです。  
-以下は簡易的なスクリプト例です。
+TypeScript 以外でも同様の型安全性を実現したい場合、Python では `typing` モジュールの `TypedDict` と `Union` を組み合わせます。
 
 ```python
-# scripts/generate_ts_types.py
-import json
-import sys
+# ====================
+# 1. 型定義 (Python)
+# ====================
+from typing import TypedDict, Union, Literal
 
-SCHEMA_FILE = sys.argv[1]
-OUTPUT_FILE = sys.argv[2]
+class SuccessResponse(TypedDict):
+    type: Literal['success']
+    data: dict
 
-with open(SCHEMA_FILE) as f:
+class ErrorResponse(TypedDict):
+    type: Literal['error']
+    error: dict
+
+ApiResult = Union[SuccessResponse, ErrorResponse]
+
+# ====================
+# 2. API 呼び出し (Python)
+# ====================
+import requests
+
+def fetch_user(id: int) -> ApiResult:
+    try:
+        resp = requests.get(f'https://api.example.com/users/{id}')
+        resp.raise_for_status()
+        return {'type': 'success', 'data': resp.json()}
+    except requests.RequestException as e:
+        return {'type': 'error', 'error': {'type': 'NETWORK', 'message': str(e)}}
+```
+
+## ハマりやすい注意点
+
+| 項目 | ポイント | 具体例 |
+|------|-----------|--------|
+| **型の更新** | `enum` に新しいエラー種別を追加したら、必ず `switch` の `default` を確認 | `case 'error':` の中で `if (res.error.type === ApiErrorType.NewError)` を忘れない |
+| **`never` チェック** | `default` で `never` を使わないと、型安全が失われる | `const _exhaustive: never = res;` を必ず書く |
+| **非同期処理の型** | `Promise<ApiResult<T>>` を返す関数は、呼び出し側で `await` を忘れない | `const result = await fetchUser(id);` |
+| **UI の再レンダリング** | エラー時に `null` を返すと、React などで `undefined` 参照が起きる | `return null;` ではなく、UI コンポーネントを分岐させる |
+| **型エイリアスの再利用** |
 
 ---
 
