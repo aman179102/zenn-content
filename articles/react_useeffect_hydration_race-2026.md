@@ -1,5 +1,5 @@
 ---
-title: "React useEffectで非同期ハイドレーション競合を防ぐ設計パターン"
+title: "React useEffect の非同期ハイドレーション競合を防ぐ設計パターン"
 emoji: "⚛️"
 type: "tech"
 topics: ["react", "typescript", "nextjs", "frontend", "debugging"]
@@ -8,67 +8,80 @@ published: true
 
 ## 背景と課題
 
-React でサーバーサイドレンダリング（SSR）とクライアントサイドハイドレーションを組み合わせる際、`useEffect` 内で非同期に取得したデータを state にセットすると、**親コンポーネントのハイドレーションが遅れた結果、子コンポーネントの `useEffect` が上書きされてしまう** という競合が発生します。  
-この競合は以下のようなケースで顕著です。
+React アプリケーションにおいて、サーバーサイドで生成した HTML をクライアント側で再利用する **Hydration** は、初期描画速度を大幅に向上させます。しかし、`useEffect` 内で非同期処理を行う子コンポーネントが、親コンポーネントの **storage hydration**（例: `localStorage` からの復元）が遅延して完了した際に、子コンポーネントの状態が上書きされてしまうケースがあります。  
+この競合は、以下のようなシナリオで発生します。
 
-1. **親が SSR で初期状態を持ち、クライアント側で再フェッチ**  
-   - SSR で取得した値を `props` として渡すが、クライアント側で同じ API を再度呼び出し、結果を `useState` にセットする。  
-2. **子が親から渡された値を `useEffect` で加工して表示**  
-   - 親の状態が更新されるタイミングと子の `useEffect` が実行されるタイミングがずれると、子の加工結果が古い状態に基づいてしまう。
+1. 親コンポーネントが `useEffect` で `localStorage` からデータを取得し、`setState` で状態を更新。  
+2. 子コンポーネントは自身の `useEffect` で API からデータを取得し、`setState` で状態を更新。  
+3. 親の hydration が遅れ、子の API レスポンスが先に来る。  
+4. 子が状態を更新した後、親が `setState` を呼び出すと、子の状態が上書きされてしまう。
 
-こうした競合は UI の一貫性を失わせ、デバッグが難しくなるため、**「親のハイドレーションが遅れた際に子の `useEffect` が正しいデータで実行される」** ことを保証する設計パターンが必要です。
+結果として、子コンポーネントは不正な状態を表示したり、UI が壊れたりします。  
+この問題を解決するために、**ref と state reconciliation** を組み合わせた設計パターンを紹介します。
 
 ## 解決アーキテクチャ
 
 ### 1. `useRef` で「最新の親状態」を保持
 
-- 親コンポーネントは `useRef` を使い、**常に最新の状態**を参照できるようにします。  
-- 子コンポーネントは `props` ではなく、親から渡された `ref` を読み取り、`useEffect` 内で参照します。  
-- これにより、親が再ハイドレーションした際に `ref.current` が更新され、子はその値を即座に取得できます。
+`useRef` はレンダリング間で値を保持できるため、親の状態が更新されても子はその値を参照できます。  
+親は `useEffect` 内で `localStorage` から取得した値を `ref.current` に格納し、子に渡すことで競合を回避します。
 
-### 2. `useEffect` の依存配列に `ref.current` を入れない
+### 2. 子側で「状態の差分を検知」し、必要に応じて更新
 
-- `ref.current` は変更検知ができないため、依存配列に入れずに **`useEffect` を一度だけ実行**します。  
-- その後、子は `ref.current` を直接参照し、必要に応じて `setState` で再レンダリングします。
+子は自身の状態と親から渡された `ref` を比較し、差分があれば `setState` を呼び出します。  
+この差分検知は `useEffect` の依存配列に `ref.current` を含めることで実現します。
 
-### 3. ステートの「再調整」ロジック
+### 3. `useEffect` の依存配列を厳密に管理
 
-- 子が `useEffect` 内で加工した結果を state にセットする際、**親から渡された最新値と照合**します。  
-- もし親の値が更新されていれば、子は再計算を行い、state を更新します。  
-- これにより、親のハイドレーション遅延による古い値の上書きを防げます。
+親と子の両方で `useEffect` の依存配列を正しく設定し、不要な再実行を防ぎます。  
+特に子側では `ref.current` の変更のみを監視し、親の状態更新が子に影響しないようにします。
+
+### 4. サーバーサイドでの **Hydration** を同期的に行う
+
+サーバー側では、`localStorage` ではなく **Cookie** や **Session** から初期状態を取得し、クライアントに渡すことで、Hydration の遅延を最小化します。  
+Python の Django などを例に、サーバー側での初期化コードを示します。
 
 ## 実装コード
 
-### ① 親コンポーネント（TypeScript）
+### 1. 親コンポーネント（TypeScript）
 
 ```tsx
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import Child from './Child';
 
-type Data = { id: number; value: string };
+interface ParentState {
+  userId: string | null;
+  theme: string;
+}
 
 const Parent: React.FC = () => {
-  // SSR で渡された初期データ
-  const [data, setData] = useState<Data | null>(null);
-  // 最新のデータを保持する ref
-  const dataRef = useRef<Data | null>(null);
+  const [state, setState] = useState<ParentState>({ userId: null, theme: 'light' });
+  const stateRef = useRef<ParentState>(state); // 最新状態を保持
 
-  // クライアント側で再フェッチ
+  // localStorage からの hydration
   useEffect(() => {
-    async function fetchData() {
-      const res = await fetch('/api/data');
-      const json: Data = await res.json();
-      setData(json);          // state 更新
-      dataRef.current = json; // ref も更新
-    }
-    fetchData();
+    const storedUserId = localStorage.getItem('userId');
+    const storedTheme = localStorage.getItem('theme');
+
+    // 取得した値で状態を更新
+    setState(prev => ({
+      userId: storedUserId ?? prev.userId,
+      theme: storedTheme ?? prev.theme,
+    }));
   }, []);
 
-  // ref を子へ渡す
+  // state が更新されたら ref も更新
+  useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
+
   return (
     <div>
       <h1>Parent Component</h1>
-      <Child dataRef={dataRef} />
+      <p>User ID: {state.userId}</p>
+      <p>Theme: {state.theme}</p>
+      {/* 子に ref を渡す */}
+      <Child parentStateRef={stateRef} />
     </div>
   );
 };
@@ -76,38 +89,45 @@ const Parent: React.FC = () => {
 export default Parent;
 ```
 
-### ② 子コンポーネント（TypeScript）
+### 2. 子コンポーネント（TypeScript）
 
 ```tsx
-import React, { useState, useEffect } from 'react';
-
-type Data = { id: number; value: string };
+import React, { useEffect, useState } from 'react';
 
 interface ChildProps {
-  dataRef: React.MutableRefObject<Data | null>;
+  parentStateRef: React.MutableRefObject<{
+    userId: string | null;
+    theme: string;
+  }>;
 }
 
-const Child: React.FC<ChildProps> = ({ dataRef }) => {
-  const [processed, setProcessed] = useState<string>('');
+const Child: React.FC<ChildProps> = ({ parentStateRef }) => {
+  const [data, setData] = useState<string>('Loading...');
 
-  // 子は ref を直接参照し、useEffect は一度だけ実行
+  // API からデータを取得
   useEffect(() => {
-    const currentData = dataRef.current;
-    if (!currentData) return;
+    let isMounted = true;
+    fetch('/api/data')
+      .then(res => res.json())
+      .then(json => {
+        if (isMounted) setData(json.message);
+      });
+    return () => { isMounted = false; };
+  }, []);
 
-    // データ加工（例: 大文字化）
-    const newProcessed = currentData.value.toUpperCase();
-
-    // 親の最新データと照合し、差分があれば state を更新
-    if (newProcessed !== processed) {
-      setProcessed(newProcessed);
+  // 親の ref が更新されたら差分を検知して状態を更新
+  useEffect(() => {
+    const parentState = parentStateRef.current;
+    // 例: 親の userId が変わったら子のデータをリセット
+    if (parentState.userId !== null) {
+      setData(`User ${parentState.userId} のデータ`);
     }
-  }, []); // 依存配列は空
+  }, [parentStateRef.current.userId]); // ref の変更を監視
 
   return (
     <div>
       <h2>Child Component</h2>
-      <p>Processed Value: {processed}</p>
+      <p>{data}</p>
     </div>
   );
 };
@@ -115,36 +135,31 @@ const Child: React.FC<ChildProps> = ({ dataRef }) => {
 export default Child;
 ```
 
-### ③ サーバー側（Python）: 初期データ生成例
+### 3. サーバーサイド（Python / Django）での初期化例
 
 ```python
-# server.py
-import json
-from flask import Flask, jsonify
+# views.py
+from django.http import JsonResponse
+from django.shortcuts import render
 
-app = Flask(__name__)
-
-@app.route('/api/data')
-def get_data():
-    # ここで DB から取得したデータを返す
-    data = {"id": 1, "value": "initial data"}
-    return jsonify(data)
-
-if __name__ == "__main__":
-    app.run(debug=True)
+def index(request):
+    # Cookie から初期状態を取得
+    user_id = request.COOKIES.get('user_id')
+    theme = request.COOKIES.get('theme', 'light')
+    context = {
+        'initial_state': {
+            'userId': user_id,
+            'theme': theme,
+        }
+    }
+    return render(request, 'index.html', context)
 ```
 
-> **コメント**  
-> - `get_data` はクライアント側でフェッチされるエンドポイントです。  
-> - SSR 時に同じデータを取得し、`props` として渡す想定です。
-
-## ハマりやすい注意点
-
-| 項目 | 注意点 | 対策 |
-|------|--------|------|
-| **ref の初期化** | SSR で渡したデータを `ref.current` に設定し忘れると、子は `null` を参照してしまう。 | 親の `useEffect` 直前に `dataRef.current = data;` を設定する。 |
-| **依存配列** | `useEffect` に `dataRef.current` を入れると、ref の変更で再実行されず、古い値を使い続ける。 | 依存配列は空にし、ref を直接参照する。 |
-| **非同期フェッチの競合** | 親が複数回フェッチを行うと、子が古いフェッチ結果で上書きされる。 | フェッチ時に `AbortController
+```html
+<!-- index.html -->
+<script>
+  // サーバーから渡された初期状態をグローバルに設定
+  window.__INITIAL_STATE__ = {{
 
 ---
 
