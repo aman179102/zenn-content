@@ -6,152 +6,137 @@ topics: ["linux", "systemd", "python", "devops", "vps"]
 published: true
 ---
 
-## 背景と課題
-1GB RAM の VPS で Python アプリケーションを常駐させる場合、メモリ不足が頻繁に発生します。  
-- **OOM killer** が起動し、プロセスが強制終了される。  
-- **swap** を利用しても I/O がボトルネックになり、レスポンスが遅くなる。  
-- systemd のデフォルト設定では `Restart=always` が有効でも、再起動が連続して失敗するとサービスが停止してしまう。  
+## 背景と課題  
+1GB の RAM を持つ VPS で Python の常駐サービスを動かす場合、メモリリークや突発的なメモリ消費がサービス停止の原因になりやすいです。  
+- **メモリ不足**: Python の GC が遅延すると、メモリ使用量が急増。  
+- **再起動ポリシー**: `systemd` のデフォルト設定だと再起動が無制限に行われ、リソースを浪費。  
+- **スワップ**: スワップを有効にするとディスク I/O が増え、レスポンスが遅くなる。  
 
-こうした状況を回避し、安定稼働を実現するために、systemd のユニット設定と Python 側の軽量設計を組み合わせることが重要です。
+これらを踏まえ、1GB RAM でも安定して稼働できる設計を紹介します。
 
-## 解決アーキテクチャ
-1. **systemd ユニットのメモリ制限**  
-   - `MemoryMax=` を設定し、プロセスが 512MiB を超えないように制御。  
-   - `MemorySwapMax=` で swap の使用量も制限し、swap 過剰利用を防止。  
+## 解決アーキテクチャ  
+1. **systemd の MemoryMax と Restart=always**  
+   - `MemoryMax` でサービスが使用できる最大メモリを制限。  
+   - `Restart=always` でクラッシュ時に自動再起動。  
+2. **swap のチューニング**  
+   - `vm.swappiness` を 10 くらいに設定し、スワップ使用を抑制。  
+3. **軽量な asyncio ワーカー**  
+   - `asyncio` を使い、I/O 待ち時間を非同期で処理。  
+   - `uvloop` を導入するとさらに高速化。  
+4. **プロセス数の制御**  
+   - `systemd` の `CPUQuota=` と `MemoryLimit=` でリソースを細かく管理。  
 
-2. **再起動ポリシー**  
-   - `Restart=always` と `RestartSec=5s` を組み合わせ、短時間での再起動を許可。  
-   - `StartLimitBurst=` と `StartLimitIntervalSec=` を調整し、連続失敗時に自動停止を防止。  
+## 実装コード  
 
-3. **Python 側の軽量設計**  
-   - `asyncio` ベースのワーカーを 4 つ程度に限定し、メモリフットプリントを抑える。  
-   - `uvloop` を利用してイベントループを高速化。  
-
-4. **swap tuning**  
-   - `vm.swappiness` を 10 に設定し、メモリがほぼ満杯になった時のみ swap を使用。  
-   - `vm.vfs_cache_pressure` を 50 に設定し、ディスクキャッシュの解放を抑制。  
-
-## 実装コード
-
-### 1. systemd ユニットファイル (`/etc/systemd/system/myapp.service`)
+### 1. systemd ユニットファイル（`/etc/systemd/system/python-worker.service`）  
 ```ini
 [Unit]
-Description=My Python Asyncio Service
+Description=Python Asyncio Worker
 After=network.target
 
 [Service]
-# Python 実行ファイルへのパス
-ExecStart=/usr/bin/python3 /opt/myapp/main.py
-# 1GB VPS で 512MiB を上限に設定
-MemoryMax=512M
-# swap も 512MiB までに制限
-MemorySwapMax=512M
-# 常に再起動を許可
+# 実行ユーザー
+User=pythonuser
+# 実行ディレクトリ
+WorkingDirectory=/home/pythonuser/app
+# スクリプト実行
+ExecStart=/usr/bin/python3 main.py
+# メモリ上限（1GB から 200MB を引いた値）
+MemoryMax=800M
+# CPU 使用率上限（80%）
+CPUQuota=80%
+# 再起動ポリシー
 Restart=always
-RestartSec=5s
-# 連続失敗時の制御
-StartLimitBurst=5
-StartLimitIntervalSec=60
-
-# 環境変数
-Environment=PYTHONUNBUFFERED=1
-Environment=LOG_LEVEL=info
+RestartSec=5
+# ログ設定
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
 ```
-
 > **ポイント**  
-> - `MemoryMax` と `MemorySwapMax` を同じ値に設定することで、swap への依存を最小化。  
-> - `RestartSec=5s` は再起動間隔を短くし、サービス停止時間を減らします。  
+> - `MemoryMax` を 800M に設定し、Python が 200M までしか消費しないように制限。  
+> - `Restart=always` でクラッシュ時に 5 秒後に再起動。  
 
-### 2. Python アプリケーション (`/opt/myapp/main.py`)
+### 2. Python スクリプト（`main.py`）  
 ```python
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
 import asyncio
-import uvloop
 import logging
 import os
+import psutil  # psutil はメモリ使用量を確認するために使用
 
-# uvloop をイベントループに設定
-asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
+logging.basicConfig(level=logging.INFO,
+                    format='%(asctime)s [%(levelname)s] %(message)s')
 
-logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO").upper(),
-    format="%(asctime)s [%(levelname)s] %(message)s",
-)
+async def async_worker(task_id: int):
+    """軽量な非同期タスク。"""
+    logging.info(f"Task {task_id} started.")
+    # I/O 待ちをシミュレート
+    await asyncio.sleep(1)
+    logging.info(f"Task {task_id} finished.")
 
-# 1 つのタスクを 4 つのワーカーで実行
-NUM_WORKERS = 4
-
-async def worker(worker_id: int):
-    """軽量な asyncio ワーカー。"""
+async def monitor_memory():
+    """定期的にメモリ使用量をログに出力。"""
+    process = psutil.Process(os.getpid())
     while True:
-        # ここに実際の処理を実装
-        logging.info(f"Worker {worker_id} is processing...")
-        await asyncio.sleep(2)  # I/O 待機をシミュレート
+        mem = process.memory_info().rss / (1024 * 1024)  # MB
+        logging.info(f"Current memory usage: {mem:.2f} MB")
+        await asyncio.sleep(10)
 
 async def main():
-    tasks = [asyncio.create_task(worker(i)) for i in range(NUM_WORKERS)]
+    # 10 個の軽量タスクを並列実行
+    tasks = [asyncio.create_task(async_worker(i)) for i in range(10)]
+    # メモリ監視タスクを同時に走らせる
+    tasks.append(asyncio.create_task(monitor_memory()))
     await asyncio.gather(*tasks)
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        logging.info("Shutting down gracefully.")
+        logging.info("Shutting down.")
 ```
-
 > **ポイント**  
-> - `uvloop` を使用することで、標準 `asyncio` よりも高速にイベントループを動作させます。  
-> - `NUM_WORKERS` を 4 に限定することで、メモリ使用量を 512MiB 以下に抑えられます。  
+> - `asyncio` で I/O 待ちを非同期に処理し、CPU をほぼアイドル状態に保つ。  
+> - `psutil` でメモリ使用量をモニタリングし、`MemoryMax` を超えないように確認。  
 
-### 3. swap tuning 用 Bash スクリプト (`/usr/local/bin/tune_swap.sh`)
+### 3. swap 設定（`/etc/sysctl.d/99-swap.conf`）  
 ```bash
-#!/bin/bash
-# swap tuning スクリプト
-
-# vm.swappiness を 10 に設定（メモリがほぼ満杯になるまで swap を使わない）
-sysctl -w vm.swappiness=10
-
-# vfs_cache_pressure を 50 に設定（ディスクキャッシュの解放を抑制）
-sysctl -w vm.vfs_cache_pressure=50
-
-echo "Swap tuning applied: swappiness=10, vfs_cache_pressure=50"
+# スワップの使用率を抑制
+vm.swappiness=10
+# 低速スワップを無効化（必要に応じて）
+vm.vfs_cache_pressure=50
 ```
+> `sysctl -p /etc/sysctl.d/99-swap.conf` で即時反映。  
 
-> **実行例**  
-> ```bash
-> sudo bash /usr/local/bin/tune_swap.sh
-> ```
+## ハマりやすい注意点  
+1. **MemoryMax の設定ミス**  
+   - `MemoryMax` を大きすぎると `systemd` が再起動を止めずに無限ループになる。  
+   - 逆に小さすぎると正常に動作しない。実際のメモリ使用量を `psutil` で確認しながら調整。  
 
-## ハマりやすい注意点
-1. **MemoryMax の値が低すぎると OOM**  
-   - アプリケーションが 512MiB を超える場合、systemd が即座に OOM で停止します。  
-   - 必要に応じて `MemoryMax` を 600MiB などに増やすか、アプリ側でメモリ使用を更に削減してください。
+2. **Restart=always の誤用**  
+   - 無限再起動はログファイルを膨らませる原因になる。  
+   - `RestartSec` を適切に設定し、再起動間隔を確保。  
 
-2. **swap の過剰使用は I/O ボトルネック**  
-   - `MemorySwapMax` を設定しても、swap が頻繁に使われるとレスポンスが低下します。  
-   - `vm.swappiness` を低めに設定し、swap の使用を最小限に抑えることが重要です。
+3. **スワップの無効化は慎重に**  
+   - スワップを完全に無効にすると、メモリが枯渇した際にプロセスが OOM で強制終了。  
+   - `vm.swappiness` を低めに設定し、必要に応じてスワップ領域を確保。  
 
-3. **Restart=always の連続失敗**  
-   - `StartLimitBurst` と `StartLimitIntervalSec` を調整しないと、連続失敗時に systemd がサービスを停止します。  
-   - 失敗原因をログで確認し、必要に応じて `RestartSec` を長くするなどの対策を行ってください。
+4. **非同期タスクの数**  
+   - タスク数が多すぎるとイベントループがオーバーヘッドを増やす。  
+   - `asyncio.Semaphore` で同時実行数を制限すると安定性が向上。  
 
-4. **Python の GC 設定**  
-   - 大量のオブジェクト生成がある場合、`gc` モジュールで自動 GC の頻度を調整するとメモリフットプリントが安定します。  
-   - 例: `gc.set_threshold(700, 10, 10)` など。
-
-5. **ログローテーション**  
-   - `systemd-journald` のログが増えすぎるとディスク容量を圧迫します。  
-   - `journald.conf` で `SystemMaxUse=` を設定し、ログサイズを制限してください。
+5. **ログの管理**  
+   - `StandardOutput=journal` で journalctl に出力されるが、ログローテーションを忘れずに。  
+   - `systemd` の `StandardError=journal` でエラーも同様に記録。  
 
 ---
 
-この設計をベースに、1GB RAM の VPS でも Python アプリケーションを安定して稼働させることが可能です。  
-必要に応じてメモリ制限や swap 設定を微調整し、実際の負荷に合わせて最適化してください。
+以上の設計と実装を踏まえれば、1GB RAM の VPS でも Python の常駐サービスを安定して稼働させることが可能です。ぜひ試してみてください。
 
 ---
 
