@@ -7,165 +7,165 @@ published: true
 ---
 
 ## 背景と課題
+近年、OpenAI や Anthropic、Google Gemini など多様な LLM プロバイダーが登場し、API を通じて自然言語処理を行うケースが増えています。  
+しかし、実際に「JSON 形式で構造化されたデータ」を返してもらうには、以下のような課題があります。
 
-近年、OpenAI GPT‑4 などの大型言語モデル（LLM）が多様な業務で活用されています。  
-しかし、実際に「JSON構造化出力」を得る際に直面する主な課題は次の通りです。
+1. **プロバイダーごとに応答フォーマットが微妙に異なる**  
+   - 例：`{\"name\": \"Alice\"}` と `{"name":"Alice"}` の差異がバリデーションエラーになる。
+2. **レートリミットや一時的障害**  
+   - 1 秒あたりのリクエスト数が上限に達すると 429 エラーが返る。
+3. **フォールバックが不十分**  
+   - あるプロバイダーが失敗した際に、別のプロバイダーへ自動で切り替えるロジックがないと、処理全体が停止してしまう。
 
-| 課題 | 具体例 | 影響 |
-|------|--------|------|
-| **出力形式の揺らぎ** | プロンプトに対して「JSON」と指示しても、モデルが自由にテキストを書き込むケース | データパイプラインが壊れる |
-| **レートリミット** | 複数リクエストを連続で送ると API が 429 を返す | 連続処理が止まる |
-| **プロバイダー間の差異** | OpenAI と Anthropic で同じプロンプトを送ってもフォーマットが異なる | フォールバックが難しい |
-| **エラー時の再試行** | 失敗時に単純にリトライすると同じエラーが繰り返される | 無駄な API コールが増える |
-
-これらを解決するために、**JSON スキーマ検証**、**レートリミットに対するバックオフ**、そして **決定的なフォールバック** を組み合わせたパイプライン設計が必要です。
-
----
+本稿では、**JSON スキーマ検証**、**レートリミットに対する指数バックオフ**、そして **決定論的フォールバック** を組み合わせた、堅牢なマルチプロバイダー LLM パイプラインを設計・実装する方法を紹介します。
 
 ## 解決アーキテクチャ
+以下のコンポーネントで構成されます。
 
-以下の図は、典型的なマルチプロバイダー LLM パイプラインの構成です。
+| コンポーネント | 役割 | 主な技術 |
+|----------------|------|----------|
+| **Request Router** | 受信したリクエストをプロバイダーへ振り分ける | Python, FastAPI |
+| **Rate Limiter** | API 呼び出し頻度を制御し、429 を回避 | `asyncio.Semaphore`, `time.sleep` |
+| **JSON Schema Validator** | 返却データが期待通りか検証 | `jsonschema` |
+| **Fallback Manager** | 失敗時に次のプロバイダーへ切り替える | 再帰的ロジック, deterministic order |
+| **Logging & Metrics** | 失敗理由・成功率を可視化 | Prometheus, Loki |
 
-```
-┌─────────────────────┐
-│ ① プロンプト生成     │
-└───────┬──────────────┘
-        │
-┌───────▼──────────────┐
-│ ② LLM 呼び出し (OpenAI) │
-│     ├─ 429 → ②b      │
-│     └─ 失敗 → ③      │
-└───────┬──────────────┘
-        │
-┌───────▼──────────────┐
-│ ②b LLM 呼び出し (Anthropic) │
-│     ├─ 429 → ②c      │
-│     └─ 失敗 → ③      │
-└───────┬──────────────┘
-        │
-┌───────▼──────────────┐
-│ ②c LLM 呼び出し (Claude) │
-│     └─ 失敗 → ③      │
-└───────┬──────────────┘
-        │
-┌───────▼──────────────┐
-│ ③ JSON スキーマ検証  │
-│     ├─ 合格 → ④      │
-│     └─ 不合格 → ⑤      │
-└───────┬──────────────┘
-        │
-┌───────▼──────────────┐
-│ ④ 成功レスポンス返却 │
-└──────────────────────┘
-```
-
-### 主要コンポーネント
-
-| コンポーネント | 役割 | 実装ポイント |
-|----------------|------|--------------|
-| **プロンプト生成** | 目的に合わせた JSON スキーマを埋め込む | スキーマを文字列化し、プロンプトに挿入 |
-| **マルチプロバイダー呼び出し** | 1 つのプロバイダーが失敗したら次へ | `asyncio` で並列化し、失敗時にフォールバック |
-| **レートリミット対策** | 429 エラー時に指数バックオフ | `asyncio.sleep` で遅延 |
-| **JSON スキーマ検証** | 受け取った文字列をスキーマに照合 | `jsonschema` ライブラリ |
-| **フォールバック** | 失敗時にデフォルト値を返却 | 予め定義したデフォルト JSON |
-
----
+### フロー
+1. **リクエスト受信** → `Request Router` がプロバイダーリストを取得。  
+2. **レートリミットチェック** → `Rate Limiter` が許可されるまで待機。  
+3. **プロバイダー呼び出し** → `async` で実行。  
+4. **JSON スキーマ検証** → `JSON Schema Validator` が失敗したら次へ。  
+5. **フォールバック** → `Fallback Manager` が次のプロバイダーへ再試行。  
+6. **成功時** → クライアントへ JSON を返却。  
+7. **失敗時** → エラーレスポンスとメトリクスを送信。
 
 ## 実装コード
 
-### 1. Python: マルチプロバイダー呼び出しと JSON 検証
+### 1. Python: マルチプロバイダー呼び出しとフォールバックロジック
 
 ```python
+# main.py
 import asyncio
 import json
+import logging
+from typing import List, Dict, Any
+
 import httpx
 from jsonschema import validate, ValidationError
 
-# ① スキーマ定義
-SCHEMA = {
+# ---------- 設定 ----------
+PROVIDERS = [
+    {"name": "openai", "endpoint": "https://api.openai.com/v1/chat/completions"},
+    {"name": "anthropic", "endpoint": "https://api.anthropic.com/v1/messages"},
+    {"name": "gemini", "endpoint": "https://api.google.com/v1/chat"},
+]
+API_KEYS = {
+    "openai": "OPENAI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+}
+JSON_SCHEMA = {
     "type": "object",
     "properties": {
         "name": {"type": "string"},
         "age": {"type": "integer"},
-        "email": {"type": "string", "format": "email"}
     },
-    "required": ["name", "age", "email"]
+    "required": ["name", "age"],
 }
+RATE_LIMIT = 5  # 1 秒あたりの最大リクエスト数
+BACKOFF_BASE = 1.0  # 秒
+MAX_RETRIES = 3
 
-# ② プロンプト生成
-def build_prompt(schema: dict) -> str:
-    return (
-        f"以下のJSON構造に従って回答してください。\n"
-        f"スキーマ: {json.dumps(schema)}\n"
-        "質問: 田中さんの情報を教えてください。"
-    )
+# ---------- ロギング ----------
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
-# ③ LLM 呼び出し（OpenAI 例）
-async def call_openai(prompt: str) -> str:
+# ---------- レートリミッタ ----------
+semaphore = asyncio.Semaphore(RATE_LIMIT)
+
+async def call_provider(provider: Dict[str, str], prompt: str) -> Dict[str, Any]:
+    """
+    指定プロバイダーへリクエストを送信し、JSON を返却する。
+    """
+    headers = {
+        "Authorization": f"Bearer {API_KEYS[provider['name']]}",
+        "Content-Type": "application/json",
+    }
+    payload = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": prompt}]}
     async with httpx.AsyncClient() as client:
-        resp = await client.post(
-            "https://api.openai.com/v1/chat/completions",
-            headers={"Authorization": f"Bearer {OPENAI_KEY}"},
-            json={
-                "model": "gpt-4o-mini",
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0,
-            },
-            timeout=30.0,
-        )
-        resp.raise_for_status()
-        return resp.json()["choices"][0]["message"]["content"]
+        response = await client.post(provider["endpoint"], headers=headers, json=payload, timeout=10.0)
+        response.raise_for_status()
+        return response.json()
 
-# ④ フォールバックロジック
-async def fetch_with_fallback(prompt: str) -> dict:
-    providers = [call_openai, call_anthropic, call_claude]  # 省略
-    backoff = 1.0
-    for provider in providers:
+async def safe_call(provider: Dict[str, str], prompt: str, retry: int = 0) -> Dict[str, Any]:
+    """
+    レートリミットと JSON 検証を行い、失敗時は再試行またはフォールバックへ。
+    """
+    async with semaphore:
         try:
-            raw = await provider(prompt)
-            # ⑤ JSON 検証
-            data = json.loads(raw)
-            validate(instance=data, schema=SCHEMA)
+            data = await call_provider(provider, prompt)
+            # JSON スキーマ検証
+            validate(instance=data, schema=JSON_SCHEMA)
+            logger.info(f"[{provider['name']}] 成功")
             return data
-        except (httpx.HTTPStatusError, ValidationError, json.JSONDecodeError) as e:
-            # 429 なら指数バックオフ
-            if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 429:
+        except (httpx.HTTPStatusError, ValidationError) as e:
+            logger.warning(f"[{provider['name']}] 失敗: {e}")
+            if retry < MAX_RETRIES:
+                backoff = BACKOFF_BASE * (2 ** retry)
                 await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 32)
-                continue
-            # それ以外は次のプロバイダーへ
-            continue
-    # ⑥ すべて失敗したらデフォルト
-    return {"name": "Unknown", "age": 0, "email": "unknown@example.com"}
+                return await safe_call(provider, prompt, retry + 1)
+            else:
+                raise
 
-# ⑦ 実行
+async def fallback_chain(prompt: str) -> Dict[str, Any]:
+    """
+    PROVIDERS の順序でフォールバックし、最終的に成功するまで試行。
+    """
+    for provider in PROVIDERS:
+        try:
+            return await safe_call(provider, prompt)
+        except Exception as e:
+            logger.error(f"[{provider['name']}] 失敗したため次へ: {e}")
+            continue
+    raise RuntimeError("全プロバイダーが失敗しました")
+
+# ---------- エンドポイント ----------
 async def main():
-    prompt = build_prompt(SCHEMA)
-    result = await fetch_with_fallback(prompt)
-    print("✅ 成功:", result)
+    prompt = "名前と年齢を JSON で返してください。"
+    result = await fallback_chain(prompt)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
 
 if __name__ == "__main__":
     asyncio.run(main())
 ```
 
 > **ポイント**  
-> * `jsonschema.validate` でスキーマ検証を行い、失敗した場合はフォールバック。  
-> * `httpx.HTTPStatusError` で 429 を検知し、指数バックオフを実装。  
-> * すべてのプロバイダーが失敗した場合はデフォルト値を返却。
+> * `asyncio.Semaphore` でレートリミットを実装。  
+> * `jsonschema.validate` で構造化データを検証。  
+> * 再試行は指数バックオフで行い、失敗時に次のプロバイダーへ切り替える。
 
-### 2. TypeScript: レートリミット対策とフォールバック
+### 2. TypeScript: JSON スキーマバリデーションと統合テスト
 
-```ts
-import fetch from 'node-fetch';
-import Ajv from 'ajv';
+```typescript
+// schema.ts
+import Ajv from "ajv";
 
-const ajv = new Ajv();
-const schema = {
-  type: 'object',
+const ajv = new Ajv({ allErrors: true });
+
+export const schema = {
+  type: "object",
   properties: {
-    name: { type: 'string' },
-    age: { type: 'integer' },
-    email: { type: 'string', format
+    name: { type: "string" },
+    age: { type: "integer" },
+  },
+  required: ["name", "age"],
+};
+
+export const validate = ajv.compile(schema);
+```
+
+```typescript
+//
 
 ---
 
