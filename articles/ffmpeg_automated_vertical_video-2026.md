@@ -7,133 +7,141 @@ published: true
 ---
 
 ## 背景と課題
-近年、TikTok や Instagram の Reels などで人気を博している縦型ショート動画は、1080×1920 の解像度で撮影されることがほぼ標準です。  
-しかし、動画の作成には映像撮影、テキストオーバーレイ、字幕生成、エフェクト追加など多くの手順が必要で、手作業だと時間がかかります。  
-そこで、**Python + FFmpeg** を組み合わせて、画像生成（Pillow）、音声合成（edge‑tts）、字幕（SRT）を自動化し、最終的に FFmpeg の `filter_complex` で一括処理するパイプラインを構築しました。
+
+近年、TikTok や Instagram Reels などの縦型ショート動画が急速に拡大しています。  
+そのため、1 本の映像を **1080×1920** の縦長フォーマットに自動で変換し、  
+テキストオーバーレイや字幕を付与するワークフローが求められています。
+
+主な課題は次の通りです。
+
+| 課題 | 具体例 |
+|------|--------|
+| **映像のリサイズとアスペクト比保持** | 横長の 1920×1080 を縦長に変換する際、黒帯を入れずにトリミングしたい |
+| **字幕の自動生成** | 音声認識ではなく、テキストを入力して WordBoundary を含む SRT を作成したい |
+| **画像オーバーレイ** | 背景画像やロゴを縦長に合わせて配置し、テキストと合わせて合成したい |
+| **パイプラインの自動化** | 複数のツール（Python, Pillow, edge-tts, FFmpeg）を連携させ、CLI から一括実行したい |
 
 ## 解決アーキテクチャ
-1. **画像生成**  
-   Pillow を使って、背景画像にテキストやロゴを重ねた 1080×1920 のフレームを作成。  
-2. **音声合成**  
-   edge‑tts の `WordBoundary` を利用し、発話単位でタイムスタンプ付き SRT を生成。  
-3. **動画合成**  
-   FFmpeg の `filter_complex` で、画像、音声、字幕を結合し、縦型動画を出力。  
-4. **自動化スクリプト**  
-   Bash スクリプトで上記ステップを順序立てて実行し、ログやエラーハンドリングを行う。
 
-以下では、実装コードを中心に解説します。
+以下の 4 つの主要コンポーネントで構成します。
+
+1. **Python スクリプト**  
+   - `edge-tts` を呼び出して WordBoundary を含む SRT を生成  
+   - `Pillow` でオーバーレイ画像を作成（ロゴ・テキスト）  
+2. **Bash スクリプト**  
+   - 上記 Python スクリプトを順次実行  
+   - FFmpeg の `filter_complex` を構築し、映像・音声・字幕・画像を合成  
+3. **FFmpeg**  
+   - `scale`、`crop`、`overlay`、`subtitles` フィルタを組み合わせて 1080×1920 の縦長動画を生成  
+4. **エラーハンドリング**  
+   - 失敗時にログを残し、再実行可能にする
 
 ## 実装コード
 
-### 1. Pillow で縦型画像を生成（Python）
+### 1. `generate_srt.py` – edge-tts で WordBoundary を含む SRT を作成
 
 ```python
-# image_generator.py
-import os
-from PIL import Image, ImageDraw, ImageFont
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
 
-# 1080x1920 の縦型キャンバスを作成
-WIDTH, HEIGHT = 1080, 1920
-bg_color = (30, 30, 30)  # ダークグレー背景
-img = Image.new('RGB', (WIDTH, HEIGHT), bg_color)
-draw = ImageDraw.Draw(img)
+"""
+edge-tts を使ってテキストから WordBoundary を含む SRT を生成します。
+"""
 
-# フォント設定（日本語フォントを指定）
-font_path = "/usr/share/fonts/truetype/noto/NotoSansJP-Regular.otf"
-font_size = 120
-font = ImageFont.truetype(font_path, font_size)
-
-# テキストを中央に描画
-text = "こんにちは、世界！"
-text_width, text_height = draw.textsize(text, font=font)
-x = (WIDTH - text_width) / 2
-y = (HEIGHT - text_height) / 2
-draw.text((x, y), text, font=font, fill=(255, 255, 255))
-
-# 画像を保存
-output_dir = "output"
-os.makedirs(output_dir, exist_ok=True)
-img_path = os.path.join(output_dir, "frame.png")
-img.save(img_path, format="PNG")
-print(f"画像を保存しました: {img_path}")
-```
-
-- **ポイント**  
-  - `ImageDraw.textsize` でテキストサイズを取得し、縦横中央に配置。  
-  - 日本語フォントを明示的に指定し、文字化けを防止。  
-  - 生成した PNG を `output/frame.png` に保存。
-
-### 2. edge‑tts で SRT を生成（Python）
-
-```python
-# subtitle_generator.py
+import sys
 import asyncio
-import os
-from edge_tts import Communicator, Voice, WordBoundary
+from pathlib import Path
+from edge_tts import Communicator, AudioConfig, SrtConfig
 
-# 音声合成設定
-voice = Voice("ja-JP-NanamiNeural")
-text = "こんにちは、世界！これは自動生成された字幕です。"
+async def main(text: str, output: Path):
+    # edge-tts の設定
+    comm = Communicator()
+    comm.set_language("ja-JP")          # 日本語
+    comm.set_voice("ja-JP-NanamiNeural")  # 好みの音声に変更可
 
-async def generate_srt():
-    comm = Communicator(voice=voice, text=text)
-    srt_path = os.path.join("output", "subtitle.srt")
-    with open(srt_path, "w", encoding="utf-8") as f:
-        # WordBoundary でタイムスタンプを取得
-        async for event in comm.run():
-            if isinstance(event, WordBoundary):
-                start_ms = int(event.offset)
-                end_ms = int(event.offset + event.duration)
-                # SRT フォーマットに書き込む
-                f.write(f"{event.index}\n")
-                f.write(f"{start_ms // 1000:02d}:{(start_ms % 1000) // 10:02d} --> "
-                        f"{end_ms // 1000:02d}:{(end_ms % 1000) // 10:02d}\n")
-                f.write(f"{event.word}\n\n")
-    print(f"SRT を保存しました: {srt_path}")
+    # SRT の設定
+    srt_cfg = SrtConfig(
+        word_boundary=True,            # WordBoundary を有効化
+        word_boundary_interval=0.1,    # 0.1 秒ごとに区切り
+    )
+
+    # 音声合成 + SRT 生成
+    await comm.synthesize(
+        text,
+        audio_config=AudioConfig(output=output.with_suffix(".wav")),
+        srt_config=srt_cfg,
+        srt_output=output,
+    )
+    print(f"SRT と音声を生成しました: {output}")
 
 if __name__ == "__main__":
-    asyncio.run(generate_srt())
+    if len(sys.argv) != 3:
+        print("Usage: generate_srt.py <text> <output.srt>")
+        sys.exit(1)
+
+    text = sys.argv[1]
+    output_path = Path(sys.argv[2])
+    asyncio.run(main(text, output_path))
 ```
 
-- **ポイント**  
-  - `edge_tts` の `WordBoundary` イベントを利用して、単語ごとの開始/終了時間を取得。  
-  - SRT のタイムスタンプは `HH:MM:SS,MS` 形式ではなく、FFmpeg で直接読み込める `HH:MM:SS,MS` 形式に変換。  
-  - `output/subtitle.srt` に保存。
+> **ポイント**  
+> * `word_boundary=True` で WordBoundary が付いた SRT が出力されます。  
+> * `srt_config.word_boundary_interval` を調整すると、単語ごとのタイミングを細かく制御できます。
 
-### 3. FFmpeg で画像・音声・字幕を結合（Bash）
+---
 
-```bash
-#!/usr/bin/env bash
-# ffmpeg_pipeline.sh
-set -euo pipefail
+### 2. `create_overlay.py` – Pillow で縦長オーバーレイ画像を生成
 
-# 変数設定
-IMG="output/frame.png"
-SRT="output/subtitle.srt"
-OUT="output/video.mp4"
+```python
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
 
-# 音声合成（edge_tts で既に生成済み）
-# ここでは音声ファイルを仮に audio.mp3 としておく
-AUDIO="output/audio.mp3"
+"""
+Pillow を使って 1080×1920 の縦長オーバーレイ画像を作成します。
+ロゴとタイトルテキストを配置します。
+"""
 
-# FFmpeg で縦型動画を作成
-ffmpeg -y \
-  -loop 1 -i "$IMG" \
-  -i "$AUDIO" \
-  -vf "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,format=yuv420p" \
-  -vf "subtitles=$SRT:force_style='FontName=NotoSansJP,FontSize=48,PrimaryColour=&HFFFFFF&'" \
-  -shortest \
-  -c:v libx264 -preset veryfast -crf 23 \
-  -c:a aac -b:a 128k \
-  "$OUT"
+from pathlib import Path
+from PIL import Image, ImageDraw, ImageFont
 
-echo "動画を生成しました: $OUT"
-```
+def create_overlay(
+    width: int,
+    height: int,
+    logo_path: Path,
+    title: str,
+    output_path: Path,
+):
+    # 背景は透明
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
 
-- **ポイント**  
-  - `-loop 1` で画像をループ再生。  
-  - `scale` と `pad` で縦型 1080×1920 に合わせ、アスペクト比を保つ。  
-  - `subtitles` フィルタで SRT を埋め込み、フォントスタイル
+    # ロゴ読み込み
+    logo = Image.open(logo_path).convert("RGBA")
+    logo_w, logo_h = logo.size
+    # 画面上部に配置
+    overlay.paste(logo, (int((width - logo_w) / 2), 50), logo)
+
+    # フォント設定（システムフォントを指定）
+    font = ImageFont.truetype("NotoSansJP-Regular.otf", 80)
+    text_w, text_h = draw.textsize(title, font=font)
+    # タイトルはロゴ下に配置
+    draw.text(
+        ((width - text_w) / 2, 50 + logo_h + 30),
+        title,
+        font=font,
+        fill=(255, 255, 255, 255),
+    )
+
+    # 透明 PNG として保存
+    overlay.save(output_path, "PNG")
+    print(f"Overlay 画像を生成: {output_path}")
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="縦長オーバーレイ画像生成")
+    parser.add_argument("--logo", required=True, help="ロゴ画像パス")
+    parser.add_argument("--title", required=True, help="タイトル文字列")
 
 ---
 
