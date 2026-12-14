@@ -8,158 +8,78 @@ published: true
 
 ## 背景と課題
 
-React アプリケーションにおいて、サーバーサイドで生成した HTML をクライアント側で再利用する **Hydration** は、初期描画速度を大幅に向上させます。しかし、`useEffect` 内で非同期処理を行う子コンポーネントが、親コンポーネントの **storage hydration**（例: `localStorage` からの復元）が遅延して完了した際に、子コンポーネントの状態が上書きされてしまうケースがあります。  
-この競合は、以下のようなシナリオで発生します。
+サーバーサイドレンダリング（SSR）で生成した HTML をクライアントに渡し、React が再度マウントする際に **hydrate** という処理が行われます。  
+この時点で `useEffect` が実行されるタイミングは、DOM が既にマウントされた後です。  
+しかし、親コンポーネントが **ローカルストレージ** などから非同期にデータを取得し、子コンポーネントに渡すケースでは、以下のような競合が発生します。
 
-1. 親コンポーネントが `useEffect` で `localStorage` からデータを取得し、`setState` で状態を更新。  
-2. 子コンポーネントは自身の `useEffect` で API からデータを取得し、`setState` で状態を更新。  
-3. 親の hydration が遅れ、子の API レスポンスが先に来る。  
-4. 子が状態を更新した後、親が `setState` を呼び出すと、子の状態が上書きされてしまう。
+1. **子コンポーネント** が `useEffect` で初期化処理を実行し、状態を更新する。  
+2. **親コンポーネント** が遅延してローカルストレージからデータを取得し、子に渡す。  
+3. 親から渡されたデータが子の `useEffect` で上書きされ、子の初期化結果が消えてしまう。
 
-結果として、子コンポーネントは不正な状態を表示したり、UI が壊れたりします。  
-この問題を解決するために、**ref と state reconciliation** を組み合わせた設計パターンを紹介します。
+この競合は「**非同期ハイドレーション競合**」と呼ばれ、ユーザー体験を損ねる原因となります。  
+特に、子コンポーネントが **マウント時に副作用**（API 呼び出しや DOM 操作）を行う場合、親からの遅延データで上書きされると、意図しない状態遷移が起きます。
 
 ## 解決アーキテクチャ
 
-### 1. `useRef` で「最新の親状態」を保持
+### 1. `useRef` で「待機中の状態」を保持
 
-`useRef` はレンダリング間で値を保持できるため、親の状態が更新されても子はその値を参照できます。  
-親は `useEffect` 内で `localStorage` から取得した値を `ref.current` に格納し、子に渡すことで競合を回避します。
+子コンポーネントは、`useEffect` 内で取得したデータを `state` にセットする前に、**ref** に一時保存します。  
+親からのデータが遅れて到着した際に、ref の値と比較し、差分があれば `state` を更新します。これにより、子の初期化結果が消えることを防げます。
 
-### 2. 子側で「状態の差分を検知」し、必要に応じて更新
+```ts
+const pendingStateRef = useRef<YourState | null>(null);
+```
 
-子は自身の状態と親から渡された `ref` を比較し、差分があれば `setState` を呼び出します。  
-この差分検知は `useEffect` の依存配列に `ref.current` を含めることで実現します。
+### 2. `useLayoutEffect` で同期的に DOM を更新
 
-### 3. `useEffect` の依存配列を厳密に管理
+`useLayoutEffect` はブラウザが描画する前に実行されるため、子の初期化と親からのデータ更新を **同期的** に処理できます。  
+親からのデータが到着した際に `useLayoutEffect` で ref と state を再調整します。
 
-親と子の両方で `useEffect` の依存配列を正しく設定し、不要な再実行を防ぎます。  
-特に子側では `ref.current` の変更のみを監視し、親の状態更新が子に影響しないようにします。
+### 3. `useEffect` の依存配列に `hydrationKey` を追加
 
-### 4. サーバーサイドでの **Hydration** を同期的に行う
+親がローカルストレージからデータを取得した際に、**hydrationKey**（例：`lastUpdated`）を更新し、子の `useEffect` を再実行させます。  
+これにより、親からのデータが確実に子に反映されます。
 
-サーバー側では、`localStorage` ではなく **Cookie** や **Session** から初期状態を取得し、クライアントに渡すことで、Hydration の遅延を最小化します。  
-Python の Django などを例に、サーバー側での初期化コードを示します。
+### 4. 状態の「リコンシリエーション」ロジック
+
+```ts
+const reconcileState = (newData: YourState) => {
+  // 既存 state と比較し、差分のみを更新
+  setState(prev => ({
+    ...prev,
+    ...newData,
+  }));
+};
+```
 
 ## 実装コード
 
-### 1. 親コンポーネント（TypeScript）
+### TypeScript（React コンポーネント）
 
 ```tsx
-import React, { useEffect, useRef, useState } from 'react';
-import Child from './Child';
+import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 
-interface ParentState {
-  userId: string | null;
-  theme: string;
-}
-
-const Parent: React.FC = () => {
-  const [state, setState] = useState<ParentState>({ userId: null, theme: 'light' });
-  const stateRef = useRef<ParentState>(state); // 最新状態を保持
-
-  // localStorage からの hydration
-  useEffect(() => {
-    const storedUserId = localStorage.getItem('userId');
-    const storedTheme = localStorage.getItem('theme');
-
-    // 取得した値で状態を更新
-    setState(prev => ({
-      userId: storedUserId ?? prev.userId,
-      theme: storedTheme ?? prev.theme,
-    }));
-  }, []);
-
-  // state が更新されたら ref も更新
-  useEffect(() => {
-    stateRef.current = state;
-  }, [state]);
-
-  return (
-    <div>
-      <h1>Parent Component</h1>
-      <p>User ID: {state.userId}</p>
-      <p>Theme: {state.theme}</p>
-      {/* 子に ref を渡す */}
-      <Child parentStateRef={stateRef} />
-    </div>
-  );
-};
-
-export default Parent;
-```
-
-### 2. 子コンポーネント（TypeScript）
-
-```tsx
-import React, { useEffect, useState } from 'react';
-
+// 子コンポーネントの props
 interface ChildProps {
-  parentStateRef: React.MutableRefObject<{
-    userId: string | null;
-    theme: string;
-  }>;
+  initialData: YourState; // SSR で渡された初期データ
+  hydrationKey: string;   // 親から渡される更新キー
 }
 
-const Child: React.FC<ChildProps> = ({ parentStateRef }) => {
-  const [data, setData] = useState<string>('Loading...');
+// 子コンポーネント
+const ChildComponent: React.FC<ChildProps> = ({ initialData, hydrationKey }) => {
+  const [state, setState] = useState<YourState>(initialData);
+  const pendingStateRef = useRef<YourState | null>(null);
 
-  // API からデータを取得
+  // ① SSR で渡されたデータを一時保存
   useEffect(() => {
-    let isMounted = true;
-    fetch('/api/data')
-      .then(res => res.json())
-      .then(json => {
-        if (isMounted) setData(json.message);
-      });
-    return () => { isMounted = false; };
-  }, []);
+    pendingStateRef.current = initialData;
+  }, [initialData]);
 
-  // 親の ref が更新されたら差分を検知して状態を更新
-  useEffect(() => {
-    const parentState = parentStateRef.current;
-    // 例: 親の userId が変わったら子のデータをリセット
-    if (parentState.userId !== null) {
-      setData(`User ${parentState.userId} のデータ`);
-    }
-  }, [parentStateRef.current.userId]); // ref の変更を監視
-
-  return (
-    <div>
-      <h2>Child Component</h2>
-      <p>{data}</p>
-    </div>
-  );
-};
-
-export default Child;
-```
-
-### 3. サーバーサイド（Python / Django）での初期化例
-
-```python
-# views.py
-from django.http import JsonResponse
-from django.shortcuts import render
-
-def index(request):
-    # Cookie から初期状態を取得
-    user_id = request.COOKIES.get('user_id')
-    theme = request.COOKIES.get('theme', 'light')
-    context = {
-        'initial_state': {
-            'userId': user_id,
-            'theme': theme,
-        }
-    }
-    return render(request, 'index.html', context)
-```
-
-```html
-<!-- index.html -->
-<script>
-  // サーバーから渡された初期状態をグローバルに設定
-  window.__INITIAL_STATE__ = {{
+  // ② 親からのデータ更新を検知し、state をリコンシリエーション
+  useLayoutEffect(() => {
+    // 親から渡された hydrationKey が変わったら再調整
+    if (hydrationKey) {
+      const newData
 
 ---
 
