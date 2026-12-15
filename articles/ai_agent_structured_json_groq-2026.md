@@ -1,5 +1,5 @@
 ---
-title: "LLMから確実にJSON構造化出力を引き出すフォールバック設計"
+title: "LLMからJSON構造化出力を確実に得るフォールバック設計と実装"
 emoji: "🤖"
 type: "tech"
 topics: ["ai", "llm", "python", "agents", "api"]
@@ -7,64 +7,93 @@ published: true
 ---
 
 ## 背景と課題
-近年、OpenAI や Anthropic、Google Gemini など多様な LLM プロバイダーが登場し、API を通じて自然言語処理を行うケースが増えています。  
-しかし、実際に「JSON 形式で構造化されたデータ」を返してもらうには、以下のような課題があります。
+近年、OpenAI や Anthropic など複数の LLM プロバイダーが登場し、API を通じて自然言語生成を行うケースが増えています。  
+しかし、LLM は「自由度の高いテキスト」を返すため、JSON 形式で構造化したデータを確実に取得することは容易ではありません。  
+主な課題は以下の通りです。
 
-1. **プロバイダーごとに応答フォーマットが微妙に異なる**  
-   - 例：`{\"name\": \"Alice\"}` と `{"name":"Alice"}` の差異がバリデーションエラーになる。
-2. **レートリミットや一時的障害**  
-   - 1 秒あたりのリクエスト数が上限に達すると 429 エラーが返る。
-3. **フォールバックが不十分**  
-   - あるプロバイダーが失敗した際に、別のプロバイダーへ自動で切り替えるロジックがないと、処理全体が停止してしまう。
+| 課題 | 詳細 |
+|------|------|
+| **JSON 失敗率** | LLM が期待したスキーマに合わない文字列を返すケースが頻発 |
+| **レートリミット** | プロバイダーごとに API 呼び出し制限が異なり、超過するとエラーが発生 |
+| **フォールバックの不確定性** | 1 つのプロバイダーが失敗した際に、別プロバイダーへ切り替えるロジックが不十分 |
+| **デバッグの難しさ** | 失敗時にどのプロバイダーが原因かを特定しにくい |
 
-本稿では、**JSON スキーマ検証**、**レートリミットに対する指数バックオフ**、そして **決定論的フォールバック** を組み合わせた、堅牢なマルチプロバイダー LLM パイプラインを設計・実装する方法を紹介します。
+これらを解決するために、**JSON Schema バリデーション**、**レートリミットに対するバックオフ**、そして **決定的なフォールバック** を組み込んだパイプラインを設計します。
 
 ## 解決アーキテクチャ
-以下のコンポーネントで構成されます。
+以下の図は、設計したマルチプロバイダー LLM パイプラインの概要です。
 
-| コンポーネント | 役割 | 主な技術 |
-|----------------|------|----------|
-| **Request Router** | 受信したリクエストをプロバイダーへ振り分ける | Python, FastAPI |
-| **Rate Limiter** | API 呼び出し頻度を制御し、429 を回避 | `asyncio.Semaphore`, `time.sleep` |
-| **JSON Schema Validator** | 返却データが期待通りか検証 | `jsonschema` |
-| **Fallback Manager** | 失敗時に次のプロバイダーへ切り替える | 再帰的ロジック, deterministic order |
-| **Logging & Metrics** | 失敗理由・成功率を可視化 | Prometheus, Loki |
+```
+┌───────────────────────┐
+│   ユーザー入力 (Prompt) │
+└─────────────┬─────────┘
+              │
+              ▼
+┌───────────────────────┐
+│   JSON Schema Validator│
+└───────┬───────────────┘
+        │
+        ▼
+┌───────────────────────┐
+│   LLM Provider 1 (OpenAI) │
+└───────┬───────────────┘
+        │ 失敗/レートリミット
+        ▼
+┌───────────────────────┐
+│   フォールバックロジック │
+└───────┬───────────────┘
+        │
+        ▼
+┌───────────────────────┐
+│   LLM Provider 2 (Anthropic) │
+└───────┬───────────────┘
+        │ 失敗/レートリミット
+        ▼
+┌───────────────────────┐
+│   エラーレポート (JSON) │
+└───────────────────────┘
+```
 
-### フロー
-1. **リクエスト受信** → `Request Router` がプロバイダーリストを取得。  
-2. **レートリミットチェック** → `Rate Limiter` が許可されるまで待機。  
-3. **プロバイダー呼び出し** → `async` で実行。  
-4. **JSON スキーマ検証** → `JSON Schema Validator` が失敗したら次へ。  
-5. **フォールバック** → `Fallback Manager` が次のプロバイダーへ再試行。  
-6. **成功時** → クライアントへ JSON を返却。  
-7. **失敗時** → エラーレスポンスとメトリクスを送信。
+### 主要コンポーネント
+1. **JSON Schema Validator**  
+   - `jsonschema` ライブラリでスキーマに対する検証を実施。  
+   - 失敗時は `ValidationError` を投げ、フォールバックへ遷移。
+
+2. **Rate‑Limit Backoff**  
+   - `tenacity` を使い、HTTP 429 や 503 に対して指数バックオフを実装。  
+   - `RetryError` が発生したら次のプロバイダーへ。
+
+3. **Deterministic Fallback**  
+   - 失敗したプロバイダーを記録し、同一リクエスト内で再試行しない。  
+   - 失敗回数が上限に達したらエラーを返す。
+
+4. **統一エラーレスポンス**  
+   - どのプロバイダーが失敗したかを含む JSON で返却。  
+   - デバッグを容易にする。
 
 ## 実装コード
+以下では、Python で実装したサンプルパイプラインを示します。  
+TypeScript での簡易フォールバック関数も併せて紹介します。
 
-### 1. Python: マルチプロバイダー呼び出しとフォールバックロジック
+### Python: マルチプロバイダー LLM パイプライン
 
 ```python
-# main.py
-import asyncio
 import json
-import logging
-from typing import List, Dict, Any
+import time
+from typing import Any, Dict, List
 
-import httpx
+import openai
+import anthropic
+import tenacity
 from jsonschema import validate, ValidationError
 
 # ---------- 設定 ----------
-PROVIDERS = [
-    {"name": "openai", "endpoint": "https://api.openai.com/v1/chat/completions"},
-    {"name": "anthropic", "endpoint": "https://api.anthropic.com/v1/messages"},
-    {"name": "gemini", "endpoint": "https://api.google.com/v1/chat"},
-]
-API_KEYS = {
-    "openai": "OPENAI_API_KEY",
-    "anthropic": "ANTHROPIC_API_KEY",
-    "gemini": "GEMINI_API_KEY",
-}
-JSON_SCHEMA = {
+OPENAI_API_KEY = "sk-..."
+ANTHROPIC_API_KEY = "sk-..."
+MAX_RETRIES = 3
+
+# JSON Schema 定義
+SCHEMA = {
     "type": "object",
     "properties": {
         "name": {"type": "string"},
@@ -72,100 +101,23 @@ JSON_SCHEMA = {
     },
     "required": ["name", "age"],
 }
-RATE_LIMIT = 5  # 1 秒あたりの最大リクエスト数
-BACKOFF_BASE = 1.0  # 秒
-MAX_RETRIES = 3
 
-# ---------- ロギング ----------
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+# ---------- バックオフデコレータ ----------
+def retry_on_rate_limit(func):
+    @tenacity.retry(
+        retry=tenacity.retry_if_exception_type((openai.error.RateLimitError, anthropic.error.RateLimitError)),
+        wait=tenacity.wait_exponential(multiplier=1, min=2, max=10),
+        stop=tenacity.stop_after_attempt(MAX_RETRIES),
+        reraise=True,
+    )
+    def wrapper(*args, **kwargs):
+        return func(*args, **kwargs)
 
-# ---------- レートリミッタ ----------
-semaphore = asyncio.Semaphore(RATE_LIMIT)
+    return wrapper
 
-async def call_provider(provider: Dict[str, str], prompt: str) -> Dict[str, Any]:
-    """
-    指定プロバイダーへリクエストを送信し、JSON を返却する。
-    """
-    headers = {
-        "Authorization": f"Bearer {API_KEYS[provider['name']]}",
-        "Content-Type": "application/json",
-    }
-    payload = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": prompt}]}
-    async with httpx.AsyncClient() as client:
-        response = await client.post(provider["endpoint"], headers=headers, json=payload, timeout=10.0)
-        response.raise_for_status()
-        return response.json()
-
-async def safe_call(provider: Dict[str, str], prompt: str, retry: int = 0) -> Dict[str, Any]:
-    """
-    レートリミットと JSON 検証を行い、失敗時は再試行またはフォールバックへ。
-    """
-    async with semaphore:
-        try:
-            data = await call_provider(provider, prompt)
-            # JSON スキーマ検証
-            validate(instance=data, schema=JSON_SCHEMA)
-            logger.info(f"[{provider['name']}] 成功")
-            return data
-        except (httpx.HTTPStatusError, ValidationError) as e:
-            logger.warning(f"[{provider['name']}] 失敗: {e}")
-            if retry < MAX_RETRIES:
-                backoff = BACKOFF_BASE * (2 ** retry)
-                await asyncio.sleep(backoff)
-                return await safe_call(provider, prompt, retry + 1)
-            else:
-                raise
-
-async def fallback_chain(prompt: str) -> Dict[str, Any]:
-    """
-    PROVIDERS の順序でフォールバックし、最終的に成功するまで試行。
-    """
-    for provider in PROVIDERS:
-        try:
-            return await safe_call(provider, prompt)
-        except Exception as e:
-            logger.error(f"[{provider['name']}] 失敗したため次へ: {e}")
-            continue
-    raise RuntimeError("全プロバイダーが失敗しました")
-
-# ---------- エンドポイント ----------
-async def main():
-    prompt = "名前と年齢を JSON で返してください。"
-    result = await fallback_chain(prompt)
-    print(json.dumps(result, ensure_ascii=False, indent=2))
-
-if __name__ == "__main__":
-    asyncio.run(main())
-```
-
-> **ポイント**  
-> * `asyncio.Semaphore` でレートリミットを実装。  
-> * `jsonschema.validate` で構造化データを検証。  
-> * 再試行は指数バックオフで行い、失敗時に次のプロバイダーへ切り替える。
-
-### 2. TypeScript: JSON スキーマバリデーションと統合テスト
-
-```typescript
-// schema.ts
-import Ajv from "ajv";
-
-const ajv = new Ajv({ allErrors: true });
-
-export const schema = {
-  type: "object",
-  properties: {
-    name: { type: "string" },
-    age: { type: "integer" },
-  },
-  required: ["name", "age"],
-};
-
-export const validate = ajv.compile(schema);
-```
-
-```typescript
-//
+# ---------- LLM 呼び出し ----------
+@retry_on_rate_limit
+def call_openai(prompt: str)
 
 ---
 
