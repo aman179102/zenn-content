@@ -1,5 +1,5 @@
 ---
-title: "TypeScriptでAPIエラー処理をDiscriminated Unionで型安全に実装"
+title: "TypeScriptでDiscriminated Unionを使ったAPIエラー処理の型安全化"
 emoji: "🛡️"
 type: "tech"
 topics: ["typescript", "cleanarchitecture", "frontend", "webdev", "types"]
@@ -7,95 +7,130 @@ published: true
 ---
 
 ## 背景と課題
-Web アプリケーションでは、API から取得したデータを UI に反映する際に、成功・失敗の状態を正確に扱うことが不可欠です。  
-従来は `any` や `unknown` を使ってエラーを捕捉し、`if (error)` で分岐させるケースが多く、  
-型安全性が低く、実行時に `undefined` へのアクセスでクラッシュするリスクが残ります。
 
-TypeScript の **Discriminated Union** と **exhaustive never-check** を組み合わせることで、  
-「すべてのケースを網羅しているか」をコンパイル時に検証し、  
-ランタイムエラーを未然に防ぐ手法を紹介します。
+Web アプリケーションでは、サーバーから取得したデータを UI に反映させる際に、**API エラー** が発生するケースが頻繁にあります。  
+従来は `any` や `unknown` をそのまま扱い、`response.status` などを直接参照していましたが、型情報が不十分なために
+
+* `undefined` 参照エラーが発生する  
+* 新しいエラーコードが追加された際に **型安全性** が失われる  
+* UI コンポーネント側で `if (response.error)` などの冗長なチェックが必要になる  
+
+これらの問題を解決するために、**Discriminated Union** と **exhaustive never-check** を組み合わせた型安全なエラーハンドリングを実装する手法を紹介します。
 
 ## 解決アーキテクチャ
-1. **API レスポンスの型を Discriminated Union で定義**  
-   ```ts
-   type ApiResponse =
-     | { type: 'success'; data: UserData }
-     | { type: 'clientError'; status: 400 | 404; message: string }
-     | { type: 'serverError'; status: 500; message: string }
-     | { type: 'networkError'; message: string };
-   ```
-2. **UI ステートを Discriminated Union で表現**  
-   ```ts
-   type UiState =
-     | { status: 'idle' }
-     | { status: 'loading' }
-     | { status: 'loaded'; data: UserData }
-     | { status: 'error'; error: ApiError };
-   ```
-3. **`assertNever` ユーティリティで exhaustive check を実装**  
-   ```ts
-   function assertNever(x: never): never {
-     throw new Error(`Unhandled case: ${JSON.stringify(x)}`);
-   }
-   ```
-4. **API 呼び出し結果を UI ステートへ変換**  
-   `switch` 文で `type` を判定し、`assertNever` で未処理ケースを検知。
 
-## 実装コード
-### 1. API レスポンスと UI ステートの型定義
+### 1. Discriminated Union でレスポンスを表現
+
+`type` フィールドを使って、成功時と失敗時を区別します。  
+`type` を共通の discriminant として持つことで、`switch` 文や `if` 文で型を絞り込むことができます。
+
 ```ts
-// user.ts
-export interface UserData {
-  id: number;
-  name: string;
-  email: string;
-}
+type SuccessResponse<T> = {
+  type: 'success';
+  data: T;
+};
 
-// apiResponse.ts
-import { UserData } from './user';
+type NotFoundError = {
+  type: 'error';
+  code: 404;
+  message: string;
+};
 
-export type ApiResponse =
-  | { type: 'success'; data: UserData }
-  | { type: 'clientError'; status: 400 | 404; message: string }
-  | { type: 'serverError'; status: 500; message: string }
-  | { type: 'networkError'; message: string };
+type UnauthorizedError = {
+  type: 'error';
+  code: 401;
+  message: string;
+};
 
-// uiState.ts
-import { UserData } from './user';
+type ApiError = NotFoundError | UnauthorizedError | { type: 'error'; code: number; message: string };
 
-export type UiState =
-  | { status: 'idle' }
-  | { status: 'loading' }
-  | { status: 'loaded'; data: UserData }
-  | { status: 'error'; error: ApiError };
-
-export type ApiError =
-  | { type: 'clientError'; status: 400 | 404; message: string }
-  | { type: 'serverError'; status: 500; message: string }
-  | { type: 'networkError'; message: string };
+type ApiResponse<T> = SuccessResponse<T> | ApiError;
 ```
 
-### 2. API 呼び出しと UI ステート変換
-```ts
-// apiService.ts
-import { ApiResponse } from './apiResponse';
-import { fetchUser } from './fetcher'; // 実際の fetch 実装
+### 2. exhaustive never-check で漏れを検知
 
-export async function getUser(id: number): Promise<ApiResponse> {
-  try {
-    const res = await fetchUser(id);
-    if (!res.ok) {
-      if (res.status === 400 || res.status === 404) {
-        return { type: 'clientError', status: res.status, message: res.statusText };
-      }
-      if (res.status === 500) {
-        return { type: 'serverError', status: 500, message: 'Internal Server Error' };
-      }
+`switch` 文の `default` で `never` 型にキャストすることで、**新しいエラーコードが追加された際にコンパイルエラー** を発生させます。  
+これにより、UI で未処理のエラーが発生するリスクを排除できます。
+
+```ts
+function handleResponse<T>(response: ApiResponse<T>) {
+  switch (response.type) {
+    case 'success':
+      // 成功時の処理
+      renderData(response.data);
+      break;
+    case 'error':
+      // エラー時の処理
+      showError(response.message);
+      break;
+    default:
+      // ここに到達したら型安全性が失われている
+      const _exhaustiveCheck: never = response;
+      throw new Error(`Unhandled response type: ${_exhaustiveCheck}`);
+  }
+}
+```
+
+### 3. UI コンポーネントでの型安全な状態管理
+
+React などの UI フレームワークでは、`useState` で状態を管理する際に同じ Discriminated Union を利用します。  
+これにより、**状態遷移が型安全に保証**され、`undefined` 参照エラーを防げます。
+
+```tsx
+type UIState<T> =
+  | { status: 'idle' }
+  | { status: 'loading' }
+  | { status: 'success'; data: T }
+  | { status: 'error'; message: string };
+
+function DataFetcher<T>() {
+  const [state, setState] = useState<UIState<T>>({ status: 'idle' });
+
+  const fetchData = async () => {
+    setState({ status: 'loading' });
+    const res = await fetch('/api/data');
+    const json = await res.json() as ApiResponse<T>;
+    handleResponse(json);
+    if (json.type === 'success') {
+      setState({ status: 'success', data: json.data });
+    } else {
+      setState({ status: 'error', message: json.message });
     }
-    const data = await res.json();
-    return { type: 'success', data };
-  } catch (e) {
-    return { type: 'networkError', message: (e as
+  };
+
+  // UI のレンダリングロジック
+  // ...
+}
+```
+
+## 実装コード
+
+### TypeScript: API 呼び出しとレスポンス処理
+
+```ts
+// src/api.ts
+export type SuccessResponse<T> = {
+  type: 'success';
+  data: T;
+};
+
+export type NotFoundError = {
+  type: 'error';
+  code: 404;
+  message: string;
+};
+
+export type UnauthorizedError = {
+  type: 'error';
+  code: 401;
+  message: string;
+};
+
+export type ApiError = NotFoundError | UnauthorizedError | { type: 'error'; code: number; message: string };
+
+export type ApiResponse<T> = SuccessResponse<T> | ApiError;
+
+//
 
 ---
 
