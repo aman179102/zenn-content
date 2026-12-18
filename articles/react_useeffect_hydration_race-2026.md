@@ -8,78 +8,158 @@ published: true
 
 ## 背景と課題
 
-サーバーサイドレンダリング（SSR）で生成した HTML をクライアントに渡し、React が再度マウントする際に **hydrate** という処理が行われます。  
-この時点で `useEffect` が実行されるタイミングは、DOM が既にマウントされた後です。  
-しかし、親コンポーネントが **ローカルストレージ** などから非同期にデータを取得し、子コンポーネントに渡すケースでは、以下のような競合が発生します。
+React でサーバーサイドレンダリング（SSR）を行う際、**hydrate** でクライアント側に再利用される DOM が生成されます。  
+しかし、親コンポーネントが **useEffect** 内で非同期に取得したデータを `localStorage` へ保存し、子コンポーネントが同じデータを `useEffect` で取得してマウント時に処理を行うケースがあります。  
+このとき、親の `useEffect` が遅延して完了すると、子の `useEffect` が既に実行済みの状態を上書きしてしまい、**競合** が発生します。
 
-1. **子コンポーネント** が `useEffect` で初期化処理を実行し、状態を更新する。  
-2. **親コンポーネント** が遅延してローカルストレージからデータを取得し、子に渡す。  
-3. 親から渡されたデータが子の `useEffect` で上書きされ、子の初期化結果が消えてしまう。
+```
+Parent   ──> useEffect (async fetch → localStorage)
+Child    ──> useEffect (fetch → state update)
+```
 
-この競合は「**非同期ハイドレーション競合**」と呼ばれ、ユーザー体験を損ねる原因となります。  
-特に、子コンポーネントが **マウント時に副作用**（API 呼び出しや DOM 操作）を行う場合、親からの遅延データで上書きされると、意図しない状態遷移が起きます。
+親が遅れて `localStorage` を更新すると、子は古い状態を保持したまま再レンダリングされ、UI が不整合になることがあります。  
+この問題を解決するために、**refs** と **state reconciliation** を組み合わせた設計パターンを紹介します。
 
 ## 解決アーキテクチャ
 
-### 1. `useRef` で「待機中の状態」を保持
+1. **親コンポーネント**  
+   - `useRef` で「最新データが格納されているか」をフラグ化。  
+   - `useEffect` で非同期取得後、`localStorage` へ保存し、フラグを `true` に設定。  
+   - さらに `useState` で「親から子へ渡すデータ」を保持し、子に `props` として渡す。
 
-子コンポーネントは、`useEffect` 内で取得したデータを `state` にセットする前に、**ref** に一時保存します。  
-親からのデータが遅れて到着した際に、ref の値と比較し、差分があれば `state` を更新します。これにより、子の初期化結果が消えることを防げます。
+2. **子コンポーネント**  
+   - `useEffect` で `props` を監視し、`localStorage` から取得したデータと比較。  
+   - 親から渡されたデータが最新であればそのまま使用し、古いデータが残っている場合は `localStorage` から再取得して状態を更新。  
+   - `useRef` で「子側で処理済みか」をフラグ化し、親のフラグが `true` になった時に再同期を行う。
 
-```ts
-const pendingStateRef = useRef<YourState | null>(null);
-```
-
-### 2. `useLayoutEffect` で同期的に DOM を更新
-
-`useLayoutEffect` はブラウザが描画する前に実行されるため、子の初期化と親からのデータ更新を **同期的** に処理できます。  
-親からのデータが到着した際に `useLayoutEffect` で ref と state を再調整します。
-
-### 3. `useEffect` の依存配列に `hydrationKey` を追加
-
-親がローカルストレージからデータを取得した際に、**hydrationKey**（例：`lastUpdated`）を更新し、子の `useEffect` を再実行させます。  
-これにより、親からのデータが確実に子に反映されます。
-
-### 4. 状態の「リコンシリエーション」ロジック
-
-```ts
-const reconcileState = (newData: YourState) => {
-  // 既存 state と比較し、差分のみを更新
-  setState(prev => ({
-    ...prev,
-    ...newData,
-  }));
-};
-```
+3. **state reconciliation**  
+   - 子側で `useEffect` 内に `if (parentRef.current && !childRef.current)` のようにフラグをチェックし、親が更新した後にのみ再同期を実行。  
+   - これにより、親の非同期処理が完了するまで子側の処理を保留し、競合を防止します。
 
 ## 実装コード
 
-### TypeScript（React コンポーネント）
+### 1. 親コンポーネント（TypeScript）
 
 ```tsx
-import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 
-// 子コンポーネントの props
-interface ChildProps {
-  initialData: YourState; // SSR で渡された初期データ
-  hydrationKey: string;   // 親から渡される更新キー
+interface Data {
+  id: number;
+  value: string;
 }
 
-// 子コンポーネント
-const ChildComponent: React.FC<ChildProps> = ({ initialData, hydrationKey }) => {
-  const [state, setState] = useState<YourState>(initialData);
-  const pendingStateRef = useRef<YourState | null>(null);
+const ParentComponent: React.FC = () => {
+  // 親側で最新データが localStorage に書き込まれたかを示すフラグ
+  const isDataSyncedRef = useRef(false);
+  const [data, setData] = useState<Data | null>(null);
 
-  // ① SSR で渡されたデータを一時保存
+  // 非同期でデータを取得し、localStorage に保存
   useEffect(() => {
-    pendingStateRef.current = initialData;
-  }, [initialData]);
+    const fetchData = async () => {
+      const response = await fetch('/api/data');
+      const json: Data = await response.json();
 
-  // ② 親からのデータ更新を検知し、state をリコンシリエーション
-  useLayoutEffect(() => {
-    // 親から渡された hydrationKey が変わったら再調整
-    if (hydrationKey) {
-      const newData
+      // localStorage へ保存
+      localStorage.setItem('appData', JSON.stringify(json));
+      isDataSyncedRef.current = true; // フラグを true に
+      setData(json); // 子へ渡すため state を更新
+    };
+
+    fetchData();
+  }, []);
+
+  return (
+    <div>
+      <h1>Parent Component</h1>
+      <ChildComponent
+        data={data}
+        isDataSyncedRef={isDataSyncedRef}
+      />
+    </div>
+  );
+};
+
+export default ParentComponent;
+```
+
+### 2. 子コンポーネント（TypeScript）
+
+```tsx
+import React, { useEffect, useRef } from 'react';
+
+interface Data {
+  id: number;
+  value: string;
+}
+
+interface ChildProps {
+  data: Data | null;
+  isDataSyncedRef: React.MutableRefObject<boolean>;
+}
+
+const ChildComponent: React.FC<ChildProps> = ({ data, isDataSyncedRef }) => {
+  // 子側で処理済みかを示すフラグ
+  const hasProcessedRef = useRef(false);
+
+  // 子の useEffect でデータ同期を行う
+  useEffect(() => {
+    // 親がまだ同期していない場合は何もしない
+    if (!isDataSyncedRef.current) return;
+
+    // 既に処理済みなら再実行しない
+    if (hasProcessedRef.current) return;
+
+    // localStorage から最新データを取得
+    const stored = localStorage.getItem('appData');
+    if (!stored) return;
+
+    const parsed: Data = JSON.parse(stored);
+
+    // 親から渡された data と比較
+    if (!data || data.id !== parsed.id) {
+      // ここで子側の state を更新（例: setLocalState(parsed)）
+      console.log('Child sync with latest data:', parsed);
+    }
+
+    hasProcessedRef.current = true; // 処理済みフラグを立てる
+  }, [data, isDataSyncedRef]);
+
+  return <div>Child Component - Data: {data?.value ?? 'loading...'}</div>;
+};
+
+export default ChildComponent;
+```
+
+### 3. サーバー側のデータ生成（Python）
+
+```python
+# server.py
+import json
+from flask import Flask, jsonify
+
+app = Flask(__name__)
+
+@app.route('/api/data')
+def get_data():
+    # 例: データベースから取得したデータ
+    data = {"id": 1, "value": "Hello from server"}
+    return jsonify(data)
+
+if __name__ == "__main__":
+    app.run(port=5000)
+```
+
+> **コメント**  
+> - `ParentComponent` は非同期で API からデータを取得し、`localStorage` と `state` に保存します。  
+> - `ChildComponent` は親の同期フラグを参照し、親が更新した後にのみ `localStorage` から再取得して状態を更新します。  
+> - `hasProcessedRef` により、子側で同じ同期処理が複数回走るのを防止します。
+
+## ハマりやすい注意点
+
+| 項目 | 説明 | 対策 |
+|------|------|------|
+| **ref の初期化** | `useRef(false)` で初期値を設定しないと `undefined` になることがあります。 | `useRef(false)` で必ず初期値を設定する。 |
+| **非同期処理の競合** | 親の `fetch`
 
 ---
 
