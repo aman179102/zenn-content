@@ -1,5 +1,5 @@
 ---
-title: "LLMからJSON構造化出力を確実に得るフォールバック設計と実装"
+title: "LLMから確実にJSON構造化出力を引き出すフォールバック設計"
 emoji: "🤖"
 type: "tech"
 topics: ["ai", "llm", "python", "agents", "api"]
@@ -7,117 +7,181 @@ published: true
 ---
 
 ## 背景と課題
-近年、OpenAI や Anthropic など複数の LLM プロバイダーが登場し、API を通じて自然言語生成を行うケースが増えています。  
-しかし、LLM は「自由度の高いテキスト」を返すため、JSON 形式で構造化したデータを確実に取得することは容易ではありません。  
-主な課題は以下の通りです。
 
-| 課題 | 詳細 |
-|------|------|
-| **JSON 失敗率** | LLM が期待したスキーマに合わない文字列を返すケースが頻発 |
-| **レートリミット** | プロバイダーごとに API 呼び出し制限が異なり、超過するとエラーが発生 |
-| **フォールバックの不確定性** | 1 つのプロバイダーが失敗した際に、別プロバイダーへ切り替えるロジックが不十分 |
-| **デバッグの難しさ** | 失敗時にどのプロバイダーが原因かを特定しにくい |
+近年、LLM（Large Language Model）を活用したデータ生成パイプラインが急速に普及しています。  
+しかし、実運用では以下のような問題が頻繁に発生します。
 
-これらを解決するために、**JSON Schema バリデーション**、**レートリミットに対するバックオフ**、そして **決定的なフォールバック** を組み込んだパイプラインを設計します。
+| 問題 | 具体例 |
+|------|--------|
+| **JSON構造化失敗** | モデルが期待するスキーマに沿わないテキストを返す |
+| **レートリミット** | APIキーの利用制限に引っかかり、リクエストが失敗 |
+| **プロバイダー切替** | 1つのサービスがダウンした際に他サービスへ切り替えが必要 |
+| **非決定性** | 同じ入力に対して毎回異なる出力が返るため、再現性が担保できない |
+
+これらの課題を解決するために、**JSONスキーマ検証**、**レートリミットバックオフ**、**決定的フォールバック**を組み合わせた堅牢なパイプライン設計が求められます。
 
 ## 解決アーキテクチャ
-以下の図は、設計したマルチプロバイダー LLM パイプラインの概要です。
 
+### 1. マルチプロバイダー構成
+
+| コンポーネント | 役割 |
+|----------------|------|
+| `ProviderClient` | 各LLMプロバイダー（OpenAI, Anthropic, Gemini 等）へのラッパー |
+| `RateLimiter` | API呼び出し頻度を制御し、レートリミットに引っかからないようにする |
+| `JSONValidator` | 返却されたテキストをJSONに変換し、スキーマに合致するか検証 |
+| `FallbackManager` | 失敗時に次のプロバイダーへフェイルオーバー |
+
+### 2. フロー
+
+1. **入力** → `ProviderClient`（順番に試す）  
+2. **レスポンス** → `JSONValidator`  
+   - 成功 → 返却  
+   - 失敗 → `FallbackManager` で次のプロバイダーへ  
+3. **レートリミット**  
+   - `RateLimiter` が制限に達したら **指数バックオフ** を実装  
+4. **ログ**  
+   - 失敗理由、プロバイダー名、タイムスタンプを記録し、後日分析に活用
+
+### 3. スキーマ設計
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "name": { "type": "string" },
+    "age":  { "type": "integer", "minimum": 0 },
+    "email": { "type": "string", "format": "email" }
+  },
+  "required": ["name", "email"]
+}
 ```
-┌───────────────────────┐
-│   ユーザー入力 (Prompt) │
-└─────────────┬─────────┘
-              │
-              ▼
-┌───────────────────────┐
-│   JSON Schema Validator│
-└───────┬───────────────┘
-        │
-        ▼
-┌───────────────────────┐
-│   LLM Provider 1 (OpenAI) │
-└───────┬───────────────┘
-        │ 失敗/レートリミット
-        ▼
-┌───────────────────────┐
-│   フォールバックロジック │
-└───────┬───────────────┘
-        │
-        ▼
-┌───────────────────────┐
-│   LLM Provider 2 (Anthropic) │
-└───────┬───────────────┘
-        │ 失敗/レートリミット
-        ▼
-┌───────────────────────┐
-│   エラーレポート (JSON) │
-└───────────────────────┘
-```
 
-### 主要コンポーネント
-1. **JSON Schema Validator**  
-   - `jsonschema` ライブラリでスキーマに対する検証を実施。  
-   - 失敗時は `ValidationError` を投げ、フォールバックへ遷移。
-
-2. **Rate‑Limit Backoff**  
-   - `tenacity` を使い、HTTP 429 や 503 に対して指数バックオフを実装。  
-   - `RetryError` が発生したら次のプロバイダーへ。
-
-3. **Deterministic Fallback**  
-   - 失敗したプロバイダーを記録し、同一リクエスト内で再試行しない。  
-   - 失敗回数が上限に達したらエラーを返す。
-
-4. **統一エラーレスポンス**  
-   - どのプロバイダーが失敗したかを含む JSON で返却。  
-   - デバッグを容易にする。
+このスキーマを `JSONValidator` で検証し、合致しない場合は自動でフォールバックをトリガーします。
 
 ## 実装コード
-以下では、Python で実装したサンプルパイプラインを示します。  
-TypeScript での簡易フォールバック関数も併せて紹介します。
 
-### Python: マルチプロバイダー LLM パイプライン
+### Python: マルチプロバイダー・レートリミット・JSON検証
 
 ```python
-import json
 import time
-from typing import Any, Dict, List
-
-import openai
-import anthropic
-import tenacity
+import json
+import requests
+from typing import List, Dict, Any
 from jsonschema import validate, ValidationError
 
-# ---------- 設定 ----------
-OPENAI_API_KEY = "sk-..."
-ANTHROPIC_API_KEY = "sk-..."
-MAX_RETRIES = 3
-
-# JSON Schema 定義
+# ---------- JSONスキーマ ----------
 SCHEMA = {
     "type": "object",
     "properties": {
         "name": {"type": "string"},
-        "age": {"type": "integer"},
+        "age": {"type": "integer", "minimum": 0},
+        "email": {"type": "string", "format": "email"}
     },
-    "required": ["name", "age"],
+    "required": ["name", "email"]
 }
 
-# ---------- バックオフデコレータ ----------
-def retry_on_rate_limit(func):
-    @tenacity.retry(
-        retry=tenacity.retry_if_exception_type((openai.error.RateLimitError, anthropic.error.RateLimitError)),
-        wait=tenacity.wait_exponential(multiplier=1, min=2, max=10),
-        stop=tenacity.stop_after_attempt(MAX_RETRIES),
-        reraise=True,
-    )
-    def wrapper(*args, **kwargs):
-        return func(*args, **kwargs)
+# ---------- レートリミッタ ----------
+class RateLimiter:
+    def __init__(self, max_calls: int, period: float):
+        self.max_calls = max_calls
+        self.period = period
+        self.calls = 0
+        self.start = time.time()
 
-    return wrapper
+    def acquire(self):
+        now = time.time()
+        if now - self.start > self.period:
+            self.start = now
+            self.calls = 0
+        if self.calls >= self.max_calls:
+            sleep = self.period - (now - self.start)
+            time.sleep(max(sleep, 0))
+            self.start = time.time()
+            self.calls = 0
+        self.calls += 1
 
-# ---------- LLM 呼び出し ----------
-@retry_on_rate_limit
-def call_openai(prompt: str)
+# ---------- プロバイダークライアント ----------
+class ProviderClient:
+    def __init__(self, name: str, endpoint: str, api_key: str):
+        self.name = name
+        self.endpoint = endpoint
+        self.api_key = api_key
+
+    def request(self, prompt: str) -> str:
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        payload = {"prompt": prompt, "max_tokens": 150}
+        resp = requests.post(self.endpoint, json=payload, headers=headers)
+        resp.raise_for_status()
+        return resp.json()["choices"][0]["text"]
+
+# ---------- フォールバックマネージャ ----------
+class FallbackManager:
+    def __init__(self, providers: List[ProviderClient], limiter: RateLimiter):
+        self.providers = providers
+        self.limiter = limiter
+
+    def get_json(self, prompt: str) -> Dict[str, Any]:
+        for provider in self.providers:
+            try:
+                self.limiter.acquire()
+                raw = provider.request(prompt)
+                data = json.loads(raw)
+                validate(instance=data, schema=SCHEMA)  # スキーマ検証
+                return data
+            except (requests.HTTPError, ValidationError, json.JSONDecodeError) as e:
+                print(f"[{provider.name}] 失敗: {e}")
+                continue
+        raise RuntimeError("全プロバイダーで失敗しました")
+
+# ---------- 使用例 ----------
+if __name__ == "__main__":
+    providers = [
+        ProviderClient("OpenAI", "https://api.openai.com/v1/chat/completions", "OPENAI_KEY"),
+        ProviderClient("Anthropic", "https://api.anthropic.com/v1/messages", "ANTHROPIC_KEY")
+    ]
+    limiter = RateLimiter(max_calls=5, period=60)  # 1分に5回まで
+    manager = FallbackManager(providers, limiter)
+
+    prompt = "以下の情報をJSONで返してください: 名前、年齢、メールアドレス"
+    result = manager.get_json(prompt)
+    print("取得したJSON:", result)
+```
+
+> **ポイント**  
+> * `RateLimiter` は単純なトークンバケット実装。  
+> * `validate` でスキーマに合致しない場合は例外を投げ、次のプロバイダーへ。  
+> * `fallback` は順序付きで行い、失敗時に自動で切替。
+
+### TypeScript: フロントエンドでのフォールバック呼び出し
+
+```ts
+// ---------- TypeScript: フロントエンドの呼び出し ----------
+import axios from 'axios';
+
+interface Person {
+  name: string;
+  age?: number;
+  email: string;
+}
+
+const providers = [
+  { name: 'openai', url: 'https://api.openai.com/v1/chat/completions', key: process.env.OPENAI_KEY },
+  { name: 'anthropic', url: 'https://api.anthropic.com/v1/messages', key: process.env.ANTHROPIC_KEY }
+];
+
+async function fetchPerson(prompt: string): Promise<Person> {
+  for (const provider of providers) {
+    try {
+      const response = await axios.post(provider.url, {
+        prompt,
+        max_tokens: 150
+      }, {
+        headers: { Authorization: `Bearer ${provider.key}` }
+      });
+
+      const data: Person = response.data.choices[0].message.content;
+      // ここで簡易スキーマチェック
+      if (!data.name || !data.email) throw new Error('スキーマ
 
 ---
 
