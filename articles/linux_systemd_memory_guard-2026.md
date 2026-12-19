@@ -1,5 +1,5 @@
 ---
-title: "1GB RAM VPSでPythonサービスを安定運用するsystemd設計"
+title: "1GB RAM VPSでPython常駐サービスを安定運用するsystemd設計"
 emoji: "🐧"
 type: "tech"
 topics: ["linux", "systemd", "python", "devops", "vps"]
@@ -7,86 +7,79 @@ published: true
 ---
 
 ## 背景と課題
-1GB の RAM を持つ VPS で Python アプリケーションを常駐させる場合、メモリリークや GC のタイミング、外部サービスとの接続数などが原因で頻繁に Out‑of‑Memory (OOM) になることがあります。  
-また、systemd のデフォルト設定ではプロセスがクラッシュした際に再起動が遅く、サービス停止時間が長くなることも課題です。  
-さらに、swap が有効だと I/O ボトルネックが発生し、レスポンスが遅くなる恐れがあります。
+1GB の RAM を搭載した VPS で Python アプリケーションを常駐させる場合、メモリリークや突発的なメモリ消費がサービス停止の原因になります。  
+また、systemd のデフォルト設定では `Restart=on-failure` しか指定されておらず、OOM（Out Of Memory）でプロセスが強制終了されても自動再起動が行われません。  
+さらに、swap を有効にしても swap のスループットが低く、パフォーマンスが大幅に低下することがあります。  
 
 ## 解決アーキテクチャ
-- **systemd の MemoryMax** を設定し、プロセスが許容メモリを超えたら自動で OOM で終了させる。  
-- **Restart=always** と **RestartSec** を組み合わせ、クラッシュ時に即座に再起動。  
-- **swap tuning**：swap を無効化し、物理メモリ不足時にページングが発生しないようにする。  
-- **軽量 asyncio worker**：`asyncio` を使い、I/O を非同期で処理し、スレッド数を最小化。  
-- **リソース監視**：`systemd` の `RuntimeMaxSec` と `CPUQuota` で長時間走行時のリソース使用を制限。  
+1. **systemd ユニットの MemoryMax を設定**  
+   - メモリ上限を 900MiB に設定し、OOM を防止。  
+2. **Restart=always を採用**  
+   - 失敗時でも必ず再起動。  
+3. **swap tuning**  
+   - `vm.swappiness` を 10 に設定し、swap の使用頻度を抑える。  
+4. **軽量な asyncio ワーカー**  
+   - `asyncio` を使い、I/O 待ち時間を効率的に処理。  
+5. **プロセス数の制御**  
+   - `systemd` の `CPUQuota` で CPU 使用率を制限。  
 
 ## 実装コード
 
 ### 1. systemd ユニットファイル（`/etc/systemd/system/myapp.service`）
 ```ini
 [Unit]
-Description=MyAsyncPythonService
+Description=My Python Asyncio Service
 After=network.target
 
 [Service]
-# Python 実行ファイルとスクリプト
+# Python 実行ファイルへのパス
 ExecStart=/usr/bin/python3 /opt/myapp/main.py
-# 1GB を超えると OOM で終了
-MemoryMax=1G
-# 失敗時に即座に再起動
+# 1GB RAM 以内に収める
+MemoryMax=900M
+# 失敗時に必ず再起動
 Restart=always
-RestartSec=5s
-# CPU 使用率を 50% に制限
-CPUQuota=50%
-# 10 分で自動停止し、再起動
-RuntimeMaxSec=600
-# 権限を制限
+RestartSec=5
+# CPU 使用率を 80% に制限
+CPUQuota=80%
+# 環境変数
+Environment=PYTHONUNBUFFERED=1
+# 権限設定
 User=myapp
 Group=myapp
-# ログは journal に送る
-StandardOutput=journal
-StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
 ```
+
 > **ポイント**  
-> - `MemoryMax=1G` は物理メモリの上限を設定し、OOM を防止します。  
-> - `Restart=always` と `RestartSec=5s` で 5 秒後に再起動。  
-> - `CPUQuota=50%` は CPU を 50% に制限し、他サービスへの影響を抑えます。
+> - `MemoryMax` はプロセスが指定サイズを超えると OOM で終了します。  
+> - `Restart=always` により、OOM で終了しても自動で再起動します。  
 
 ### 2. Python アプリケーション（`/opt/myapp/main.py`）
 ```python
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-
 import asyncio
-import aiohttp
-import logging
 import os
+import logging
 
 logging.basicConfig(level=logging.INFO,
                     format='[%(asctime)s] %(levelname)s %(message)s')
 
-# 1. 非同期 HTTP クライアント
-async def fetch(session, url):
-    async with session.get(url, timeout=10) as resp:
-        return await resp.text()
+async def handle_request(request_id: int):
+    """軽量な非同期タスク。"""
+    logging.info(f"Start handling request {request_id}")
+    # I/O 待ちをシミュレート
+    await asyncio.sleep(1)
+    logging.info(f"Finished request {request_id}")
 
-# 2. 定期タスク
-async def periodic_task():
-    async with aiohttp.ClientSession() as session:
-        while True:
-            try:
-                data = await fetch(session, 'https://api.example.com/data')
-                logging.info(f"Fetched data: {data[:50]}...")
-            except Exception as e:
-                logging.error(f"Error fetching: {e}")
-            await asyncio.sleep(30)  # 30 秒ごとに実行
-
-# 3. メイン
 async def main():
-    logging.info("Service started")
-    # 1 つの worker で十分。必要に応じて Task を増やす
-    await periodic_task()
+    """メインループ。"""
+    request_id = 0
+    while True:
+        # 1 秒ごとに新しいタスクを生成
+        asyncio.create_task(handle_request(request_id))
+        request_id += 1
+        await asyncio.sleep(1)
 
 if __name__ == "__main__":
     try:
@@ -94,45 +87,51 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         logging.info("Service stopped by user")
 ```
-> **ポイント**  
-> - `asyncio.run` でイベントループを起動。  
-> - `aiohttp` を使い、I/O を非同期で処理。  
-> - `asyncio.sleep` でタスク間の待機を実装。  
-> - 1GB RAM で動作するよう、メモリ使用量を抑える設計。
 
-### 3. swap 無効化スクリプト（`/usr/local/bin/disable-swap.sh`）
+> **ポイント**  
+> - `asyncio.create_task` でタスクを非同期に実行し、CPU をほとんど使わない設計。  
+> - `MemoryMax` を超えないように、タスク数を制御するロジックを追加する場合は `asyncio.Semaphore` を利用すると便利です。  
+
+### 3. swap tuning 用 Bash スクリプト（`/usr/local/bin/tune_swap.sh`）
 ```bash
-#!/usr/bin/env bash
-# swap を無効化し、/etc/fstab から永続化する
-
-# 既存の swap を即時無効化
-swapoff -a
-
-# fstab から swap エントリをコメントアウト
-sed -i.bak '/^\s*[^#]*\s*swap\s*/s/^/#/' /etc/fstab
-
-echo "Swap has been disabled. Reboot may be required for changes to take effect."
+#!/bin/bash
+# swap tuning スクリプト
+# 1. vm.swappiness を 10 に設定
+sysctl -w vm.swappiness=10
+# 2. swap のサイズを 512MiB に固定（必要に応じて変更）
+swapon --discard -s 512M
+echo "Swap tuned: swappiness=10, size=512MiB"
 ```
-> **ポイント**  
-> - 物理メモリが 1GB しかない環境では swap が I/O ボトルネックになるため、無効化が推奨。  
-> - `sed` で `fstab` を編集し、再起動後も swap が有効にならないようにする。
+> **実行手順**  
+> ```bash
+> sudo chmod +x /usr/local/bin/tune_swap.sh
+> sudo /usr/local/bin/tune_swap.sh
+> ```
 
 ## ハマりやすい注意点
 1. **MemoryMax の設定ミス**  
-   - `MemoryMax=1G` とした場合、実際に使用されるメモリが 1GB を超えると OOM。  
-   - 余裕を持たせるなら `MemoryMax=900M` などに設定し、`systemd` の `OOMScoreAdjust` で優先度を調整する。
+   - `MemoryMax` を 1GB 以上に設定すると、実際の RAM を超えて OOM が発生しやすい。  
+   - 1GB の VPS では 900MiB くらいに抑えると安全です。  
 
-2. **Restart の無限ループ**  
-   - `Restart=always` だけでは、短時間で連続してクラッシュした場合に再起動が続く。  
-   - `StartLimitBurst` と `StartLimitIntervalSec` を設定し、一定回数以上失敗したら停止させる。
+2. **Restart=always の副作用**  
+   - 無限再起動ループになる可能性があるため、`RestartSec` を適切に設定。  
+   - `systemd-analyze` で再起動頻度を確認し、必要なら `Restart=on-failure` に戻す。  
 
-3. **swap の再有効化**  
-   - `disable-swap.sh` を実行した後に `swapoff -a` を忘れると、swap が残っている。  
-   - `systemctl daemon-reload` で unit ファイルを再読み込みした後、`systemctl restart myapp` でサービスを再起動。
+3. **swap の過剰使用**  
+   - `vm.swappiness` を 10 に設定しても、メモリ不足時は swap が頻繁に使用される。  
+   - swap サイズは物理メモリの 1/2 以内に抑えると、ディスク I/O の遅延を最小限に。  
 
-4. **CPUQuota の設定ミス**  
-   - `CPUQuota=50%` は 1 CPU コアに対して 50% を意味する。  
-   - マルチコア環境で 100% を超える
+4. **Python の GC 設定**  
+   - 大量のオブジェクト生成がある場合は `gc.set_threshold` で GC の頻度を調整。  
+   - 例: `gc.set_threshold(700, 10, 10)` で頻繁に GC を走らせる。  
+
+5. **systemd の CPUQuota**  
+   - CPUQuota を設定しすぎるとタスクが遅延し、レスポンスが悪化。  
+   - 実際の CPU 使用率を `top` で確認し、適切に調整。  
+
+---
+
+以上の設定を組み合わせることで、1GB RAM の VPS でも Python アプリケーションを安定して常駐運用できます。ぜひ試してみてください。
 
 ---
 
