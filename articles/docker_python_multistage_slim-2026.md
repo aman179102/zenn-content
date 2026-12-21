@@ -1,5 +1,5 @@
 ---
-title: "PythonマイクロサービスのDockerイメージを80%軽量化する実践手法"
+title: "PythonマイクロサービスのDockerイメージを80%軽量化する手法"
 emoji: "🐳"
 type: "tech"
 topics: ["docker", "python", "devops", "linux", "performance"]
@@ -8,152 +8,149 @@ published: true
 
 ## 背景と課題
 
-近年、クラウドネイティブ開発では **Python** を使ったマイクロサービスが急速に普及しています。  
-しかし、Python の標準的な Docker イメージは **1.5GB** 前後になることが多く、レジストリへのプッシュやデプロイ時に帯域を圧迫します。  
-特に **Kubernetes** で多数の Pod を走らせる場合、イメージサイズは直接 **起動時間** と **リソース消費** に影響します。
+近年、クラウドネイティブ開発の主流はマイクロサービス化です。  
+Pythonで書かれたAPIは開発速度と豊富なライブラリが魅力ですが、  
+そのまま Docker イメージにすると **200 MB 以上** になることが多く、  
+CI/CD パイプラインのビルド時間やレジストリの帯域幅、  
+実行時のメモリ・CPU 負荷が増大します。  
+さらに、デフォルトの `python:3.11-slim` でも不要なパッケージが残っているため、  
+セキュリティリスクが高まります。
 
-主な課題は以下の通りです。
+そこで、以下の要件を満たす軽量化手法を検討します。
 
-| 課題 | 具体例 |
+| 要件 | 具体例 |
 |------|--------|
-| 依存パッケージの重複 | `pip install` で同じライブラリを複数回ダウンロード |
-| 開発環境と本番環境の差異 | `python:3.11-slim` でビルドし、`python:3.11` で実行するとサイズが増大 |
-| root ユーザーでの実行 | セキュリティリスクが高く、不要な権限を持つ |
-| イメージの再ビルド頻度 | 変更があるたびに全体を再ビルドすると時間がかかる |
+| **multi‑stage build** | ビルド時に不要なビルドツールを除外 |
+| **wheel caching** | 依存パッケージを再ビルドせずにキャッシュ |
+| **non‑root execution** | コンテナ実行時に root 権限を持たないユーザー |
+| **minimal distroless/slim runtime** | 必要最小限の OS ランタイム |
 
 ## 解決アーキテクチャ
 
-以下の手法を組み合わせることで、イメージサイズを **約 80%** 軽量化します。
+以下の構成でイメージサイズを 80% 以上削減します。
 
-1. **マルチステージビルド**  
-   - ビルドステージで `pip install --no-cache-dir` を実行し、不要なキャッシュを削除  
-   - 依存パッケージを **wheel** 形式でキャッシュし、再ビルド時に再利用
+```
+┌───────────────────────┐
+│ 1️⃣ Build Stage        │
+│   ├─ python:3.11-slim │
+│   │   ├─ install build‑deps
+│   │   ├─ pip wheel cache
+│   │   └─ build wheels
+│   └─ COPY src/ → /app
+│
+├───────────────────────┤
+│ 2️⃣ Runtime Stage      │
+│   ├─ gcr.io/distroless/python3.11
+│   │   ├─ COPY --from=build /app /app
+│   │   ├─ COPY --from=build /usr/local/lib/python3.11/site‑packages /usr/local/lib/python3.11/site‑packages
+│   │   └─ USER nonroot
+│   └─ CMD ["python", "-m", "app.main"]
+└───────────────────────┘
+```
 
-2. **wheel キャッシュの活用**  
-   - `pip wheel` でビルド済みの wheel をローカルに保存  
-   - 次回ビルド時に `--find-links` でローカルキャッシュを参照
+### 主要ポイント
 
-3. **非 root ユーザーで実行**  
-   - `USER appuser` を設定し、最小権限でアプリを起動  
-   - `--no-root` オプションを使った `pip install` で root 権限を回避
+1. **ビルドステージ**  
+   * `python:3.11-slim` をベースに、ビルドに必要な `gcc`, `musl-dev` などをインストール。  
+   * `pip wheel` で依存パッケージを wheel 形式でキャッシュし、再ビルドを回避。  
+   * `--no-cache-dir` を付けてキャッシュディレクトリを削除。
 
-4. **distroless/slim ランタイムイメージ**  
-   - `gcr.io/distroless/python3` などの **distroless** イメージは OS ライブラリを含まないためサイズが大幅に削減  
-   - `python:3.11-slim-buster` も軽量化に有効
+2. **ランタイムステージ**  
+   * `distroless/python3.11` は Python ランタイムだけを含む最小イメージ。  
+   * `COPY --from=build` でビルド済みのアプリと wheel をコピー。  
+   * `USER nonroot` で非 root 実行。
 
-5. **ビルドキャッシュの最適化**  
-   - `docker buildx` と `--cache-from` / `--cache-to` を使用してビルドキャッシュを共有  
-   - `--target` でビルドステージを分割し、変更がない部分は再ビルド不要
+3. **非 root ユーザー作成**  
+   * `adduser --disabled-password --gecos "" nonroot` でユーザーを作成し、権限を最小化。
 
 ## 実装コード
 
-### 1. Dockerfile（マルチステージビルド）
+### Dockerfile（multi‑stage build + wheel caching）
 
-```dockerfile
-# ---- ビルドステージ ----
-FROM python:3.11-slim-buster AS builder
+```Dockerfile
+# 1️⃣ Build Stage
+FROM python:3.11-slim AS build
 
 # 必要なビルドツールをインストール
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
+    gcc \
+    musl-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# ワーキングディレクトリ設定
+# 作業ディレクトリを作成
 WORKDIR /app
 
 # 依存パッケージを wheel 形式でキャッシュ
-COPY requirements.txt .
-RUN pip wheel --no-cache-dir -r requirements.txt -w /wheels
+COPY pyproject.toml poetry.lock ./
+RUN pip install --upgrade pip \
+    && pip install --no-cache-dir poetry \
+    && poetry export -f requirements.txt --output requirements.txt \
+    && pip wheel --no-cache-dir -r requirements.txt -w /wheel_cache
 
 # アプリケーションコードをコピー
-COPY . .
+COPY src/ .
 
-# 本番用にビルド済みの wheel をインストール
-RUN pip install --no-cache-dir --no-index --find-links=/wheels -r requirements.txt
+# 2️⃣ Runtime Stage
+FROM gcr.io/distroless/python3.11
 
-# ---- ランタイムステージ ----
-FROM gcr.io/distroless/python3-debian12
+# non-root ユーザーを作成
+RUN adduser --disabled-password --gecos "" nonroot
 
-# 非 root ユーザーを作成
-RUN addgroup --system appgroup && adduser --system --ingroup appgroup appuser
+# ビルド済みアプリと wheel をコピー
+COPY --from=build /app /app
+COPY --from=build /wheel_cache /wheel_cache
 
-# アプリケーションファイルをコピー
-COPY --from=builder /app /app
+# 依存パッケージをインストール（wheel から）
+RUN pip install --no-index --find-links=/wheel_cache -r /app/requirements.txt
+
+# 作業ディレクトリ設定
 WORKDIR /app
 
-# ポート設定
-EXPOSE 8000
+# non-root で実行
+USER nonroot
 
-# 実行ユーザーを設定
-USER appuser
-
-# アプリケーション起動
-CMD ["python", "app/main.py"]
+# エントリポイント
+CMD ["python", "-m", "app.main"]
 ```
 
-> **ポイント**  
-> * `pip wheel` でビルド済みの wheel を `/wheels` に保存し、次回ビルド時に再利用。  
-> * `gcr.io/distroless/python3-debian12` は OS ライブラリを含まないため、最終イメージは **~200MB** 前後に抑えられます。
-
-### 2. Python スクリプト（wheel キャッシュの生成）
+### Python アプリ例（`src/app/main.py`）
 
 ```python
-# scripts/generate_wheels.py
-"""
-wheel キャッシュを生成するスクリプト
-"""
+# src/app/main.py
+from fastapi import FastAPI
 
-import subprocess
-import sys
-from pathlib import Path
+app = FastAPI()
 
-REQUIREMENTS = Path("requirements.txt")
-WHEEL_DIR = Path("wheels")
-
-def main() -> None:
-    WHEEL_DIR.mkdir(exist_ok=True)
-    # pip wheel で wheel を生成
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pip",
-            "wheel",
-            "--no-cache-dir",
-            "-r",
-            str(REQUIREMENTS),
-            "-w",
-            str(WHEEL_DIR),
-        ],
-        check=True,
-    )
-    print(f"Wheel files are saved to {WHEEL_DIR}")
-
-if __name__ == "__main__":
-    main()
+@app.get("/health")
+async def health() -> dict:
+    """ヘルスチェックエンドポイント"""
+    return {"status": "ok"}
 ```
 
-> **使い方**  
-> ```bash
-> python scripts/generate_wheels.py
-> ```  
-> 生成された wheel は Dockerfile の `COPY --from=builder` で参照されます。
-
-### 3. Bash スクリプト（ビルドとキャッシュ共有）
+### Bash スクリプトでビルド＆プッシュ（CI 用）
 
 ```bash
 #!/usr/bin/env bash
-# build.sh - Docker Build with cache sharing
-
 set -euo pipefail
 
-# Docker Buildx プラグインを有効化
-docker buildx create --use
+IMAGE_NAME="gcr.io/my-project/python-microservice"
+TAG="v1.0.0"
 
-# キャッシュを共有するためのイメージ名
-CACHE_IMAGE=repo/python-microservice-cache
+# Docker Build
+docker build --progress=plain -t "$IMAGE_NAME:$TAG" .
 
-# 1. キャッシュイメージをプル
+# Push to GCR
+docker push "$IMAGE_NAME:$TAG"
+```
+
+## ハマりやすい注意点
+
+| 項目 | よくあるミス | 対策 |
+|------|--------------|------|
+| **wheel キャッシュ** | `pip wheel` で生成した wheel を `/wheel_cache` に保存し忘れる | `-w /wheel_cache` を必ず指定 |
+| **依存パッケージのインストール** | `pip install -r requirements.txt` で再ビルドが発生 | `--no-index --find-links=/wheel_cache` を付与 |
+| **非 root 実行** | `distroless` では `/app` の所有
 
 ---
 
