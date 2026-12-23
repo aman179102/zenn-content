@@ -8,180 +8,145 @@ published: true
 
 ## 背景と課題
 
-近年、LLM（Large Language Model）を活用したデータ生成パイプラインが急速に普及しています。  
-しかし、実運用では以下のような問題が頻繁に発生します。
+近年、**LLM (Large Language Model)** を利用したデータ生成は多様な業務で採用されています。  
+しかし、LLM は自然言語を生成することを前提としているため、**JSON 形式の構造化データ** を正確に返すことが保証されません。  
+その結果、以下のような課題が発生します。
 
-| 問題 | 具体例 |
-|------|--------|
-| **JSON構造化失敗** | モデルが期待するスキーマに沿わないテキストを返す |
-| **レートリミット** | APIキーの利用制限に引っかかり、リクエストが失敗 |
-| **プロバイダー切替** | 1つのサービスがダウンした際に他サービスへ切り替えが必要 |
-| **非決定性** | 同じ入力に対して毎回異なる出力が返るため、再現性が担保できない |
+| 課題 | 影響 |
+|------|------|
+| **不整合な JSON** | データパイプラインが停止 |
+| **レートリミット超過** | API 利用停止・料金増大 |
+| **単一プロバイダー依存** | 可用性低下 |
+| **不確定なフォールバック** | データ品質のばらつき |
 
-これらの課題を解決するために、**JSONスキーマ検証**、**レートリミットバックオフ**、**決定的フォールバック**を組み合わせた堅牢なパイプライン設計が求められます。
+これらを解決するには、**JSON スキーマ検証**、**レートリミットに対するバックオフ**、そして**決定的なフォールバック設計**が不可欠です。
 
 ## 解決アーキテクチャ
 
-### 1. マルチプロバイダー構成
+以下の構成で、LLM から確実に JSON を取得できるパイプラインを設計します。
+
+```
+┌─────────────────────┐
+│ ① 受信リクエスト   │
+└───────┬─────────────┘
+        │
+        ▼
+┌─────────────────────┐
+│ ② プロバイダー選択 │ ① 主要プロバイダー（OpenAI, Anthropic 等） ② 予備プロバイダー（Gemini, Azure 等）
+└───────┬─────────────┘
+        │
+        ▼
+┌─────────────────────┐
+│ ③ JSON スキーマ検証 │ ① jsonschema で検証 ② 検証失敗時はフォールバックへ
+└───────┬─────────────┘
+        │
+        ▼
+┌─────────────────────┐
+│ ④ レートリミット対策 │ ① Exponential Backoff ② 最大リトライ回数制御
+└───────┬─────────────┘
+        │
+        ▼
+┌─────────────────────┐
+│ ⑤ フォールバック   │ ① 予備プロバイダーへリクエスト ② ローカルモデル（t5-small など）へ切り替え
+└───────┬─────────────┘
+        │
+        ▼
+┌─────────────────────┐
+│ ⑥ 成功レスポンス   │ ① JSON 形式で返却 ② 失敗時はエラーメッセージ
+└─────────────────────┘
+```
+
+### キーコンポーネント
 
 | コンポーネント | 役割 |
 |----------------|------|
-| `ProviderClient` | 各LLMプロバイダー（OpenAI, Anthropic, Gemini 等）へのラッパー |
-| `RateLimiter` | API呼び出し頻度を制御し、レートリミットに引っかからないようにする |
-| `JSONValidator` | 返却されたテキストをJSONに変換し、スキーマに合致するか検証 |
-| `FallbackManager` | 失敗時に次のプロバイダーへフェイルオーバー |
-
-### 2. フロー
-
-1. **入力** → `ProviderClient`（順番に試す）  
-2. **レスポンス** → `JSONValidator`  
-   - 成功 → 返却  
-   - 失敗 → `FallbackManager` で次のプロバイダーへ  
-3. **レートリミット**  
-   - `RateLimiter` が制限に達したら **指数バックオフ** を実装  
-4. **ログ**  
-   - 失敗理由、プロバイダー名、タイムスタンプを記録し、後日分析に活用
-
-### 3. スキーマ設計
-
-```json
-{
-  "type": "object",
-  "properties": {
-    "name": { "type": "string" },
-    "age":  { "type": "integer", "minimum": 0 },
-    "email": { "type": "string", "format": "email" }
-  },
-  "required": ["name", "email"]
-}
-```
-
-このスキーマを `JSONValidator` で検証し、合致しない場合は自動でフォールバックをトリガーします。
+| **ProviderManager** | 複数プロバイダーを順に試し、失敗時に次へ移行 |
+| **SchemaValidator** | `jsonschema` でスキーマ検証 |
+| **BackoffHandler** | `tenacity` で指数バックオフ |
+| **FallbackEngine** | 予備プロバイダー・ローカルモデルへ切り替え |
+| **Logger** | 失敗原因を詳細に記録 |
 
 ## 実装コード
 
-### Python: マルチプロバイダー・レートリミット・JSON検証
+### 1. Python: LLM 呼び出しとフォールバックロジック
 
 ```python
-import time
+# lmm_fallback.py
 import json
-import requests
+import logging
 from typing import List, Dict, Any
+import httpx
 from jsonschema import validate, ValidationError
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 
-# ---------- JSONスキーマ ----------
+# JSON スキーマ定義
 SCHEMA = {
     "type": "object",
     "properties": {
         "name": {"type": "string"},
-        "age": {"type": "integer", "minimum": 0},
+        "age": {"type": "integer"},
         "email": {"type": "string", "format": "email"}
     },
-    "required": ["name", "email"]
+    "required": ["name", "age", "email"]
 }
 
-# ---------- レートリミッタ ----------
-class RateLimiter:
-    def __init__(self, max_calls: int, period: float):
-        self.max_calls = max_calls
-        self.period = period
-        self.calls = 0
-        self.start = time.time()
+# プロバイダー情報
+PROVIDERS = [
+    {"name": "OpenAI", "url": "https://api.openai.com/v1/chat/completions", "api_key": "OPENAI_KEY"},
+    {"name": "Anthropic", "url": "https://api.anthropic.com/v1/messages", "api_key": "ANTHROPIC_KEY"},
+    # 予備プロバイダー
+    {"name": "Gemini", "url": "https://api.gemini.com/v1/chat", "api_key": "GEMINI_KEY"},
+]
 
-    def acquire(self):
-        now = time.time()
-        if now - self.start > self.period:
-            self.start = now
-            self.calls = 0
-        if self.calls >= self.max_calls:
-            sleep = self.period - (now - self.start)
-            time.sleep(max(sleep, 0))
-            self.start = time.time()
-            self.calls = 0
-        self.calls += 1
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
-# ---------- プロバイダークライアント ----------
-class ProviderClient:
-    def __init__(self, name: str, endpoint: str, api_key: str):
-        self.name = name
-        self.endpoint = endpoint
-        self.api_key = api_key
+def build_payload(prompt: str) -> Dict[str, Any]:
+    """LLM 用プロンプトを構築"""
+    return {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": prompt}],
+        "response_format": {"type": "json_object"}
+    }
 
-    def request(self, prompt: str) -> str:
-        headers = {"Authorization": f"Bearer {self.api_key}"}
-        payload = {"prompt": prompt, "max_tokens": 150}
-        resp = requests.post(self.endpoint, json=payload, headers=headers)
-        resp.raise_for_status()
-        return resp.json()["choices"][0]["text"]
+@retry(
+    stop=stop_after_attempt(3),
+    wait=wait_exponential(multiplier=1, min=2, max=10),
+    retry=retry_if_exception_type((httpx.RequestError, httpx.HTTPStatusError))
+)
+def call_provider(provider: Dict[str, str], payload: Dict[str, Any]) -> Dict[str, Any]:
+    """単一プロバイダーへのリクエスト"""
+    headers = {"Authorization": f"Bearer {provider['api_key']}", "Content-Type": "application/json"}
+    with httpx.Client(timeout=10) as client:
+        response = client.post(provider["url"], headers=headers, json=payload)
+        response.raise_for_status()
+        return response.json()
 
-# ---------- フォールバックマネージャ ----------
-class FallbackManager:
-    def __init__(self, providers: List[ProviderClient], limiter: RateLimiter):
-        self.providers = providers
-        self.limiter = limiter
+def validate_json(data: Dict[str, Any]) -> bool:
+    """JSON スキーマ検証"""
+    try:
+        validate(instance=data, schema=SCHEMA)
+        return True
+    except ValidationError as e:
+        logger.warning(f"Schema validation failed: {e.message}")
+        return False
 
-    def get_json(self, prompt: str) -> Dict[str, Any]:
-        for provider in self.providers:
-            try:
-                self.limiter.acquire()
-                raw = provider.request(prompt)
-                data = json.loads(raw)
-                validate(instance=data, schema=SCHEMA)  # スキーマ検証
+def get_structured_output(prompt: str) -> Dict[str, Any]:
+    """メインエントリポイント"""
+    payload = build_payload(prompt)
+
+    for provider in PROVIDERS:
+        logger.info(f"Trying provider: {provider['name']}")
+        try:
+            raw = call_provider(provider, payload)
+            # 例: OpenAI なら raw['choices'][0]['message']['content']
+            content = raw.get("choices", [{}])[0].get("message", {}).get("content", "")
+            data = json.loads(content)
+            if validate_json(data):
+                logger.info("JSON validation succeeded")
                 return data
-            except (requests.HTTPError, ValidationError, json.JSONDecodeError) as e:
-                print(f"[{provider.name}] 失敗: {e}")
-                continue
-        raise RuntimeError("全プロバイダーで失敗しました")
-
-# ---------- 使用例 ----------
-if __name__ == "__main__":
-    providers = [
-        ProviderClient("OpenAI", "https://api.openai.com/v1/chat/completions", "OPENAI_KEY"),
-        ProviderClient("Anthropic", "https://api.anthropic.com/v1/messages", "ANTHROPIC_KEY")
-    ]
-    limiter = RateLimiter(max_calls=5, period=60)  # 1分に5回まで
-    manager = FallbackManager(providers, limiter)
-
-    prompt = "以下の情報をJSONで返してください: 名前、年齢、メールアドレス"
-    result = manager.get_json(prompt)
-    print("取得したJSON:", result)
-```
-
-> **ポイント**  
-> * `RateLimiter` は単純なトークンバケット実装。  
-> * `validate` でスキーマに合致しない場合は例外を投げ、次のプロバイダーへ。  
-> * `fallback` は順序付きで行い、失敗時に自動で切替。
-
-### TypeScript: フロントエンドでのフォールバック呼び出し
-
-```ts
-// ---------- TypeScript: フロントエンドの呼び出し ----------
-import axios from 'axios';
-
-interface Person {
-  name: string;
-  age?: number;
-  email: string;
-}
-
-const providers = [
-  { name: 'openai', url: 'https://api.openai.com/v1/chat/completions', key: process.env.OPENAI_KEY },
-  { name: 'anthropic', url: 'https://api.anthropic.com/v1/messages', key: process.env.ANTHROPIC_KEY }
-];
-
-async function fetchPerson(prompt: string): Promise<Person> {
-  for (const provider of providers) {
-    try {
-      const response = await axios.post(provider.url, {
-        prompt,
-        max_tokens: 150
-      }, {
-        headers: { Authorization: `Bearer ${provider.key}` }
-      });
-
-      const data: Person = response.data.choices[0].message.content;
-      // ここで簡易スキーマチェック
-      if (!data.name || !data.email) throw new Error('スキーマ
+            else:
+                logger.info("JSON validation failed, moving to next provider")
 
 ---
 
