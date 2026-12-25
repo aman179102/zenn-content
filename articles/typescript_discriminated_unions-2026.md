@@ -1,5 +1,5 @@
 ---
-title: "TypeScriptのDiscriminated UnionでAPIエラー処理を型安全に"
+title: "Discriminated UnionでAPIエラーを型安全に処理する方法"
 emoji: "🛡️"
 type: "tech"
 topics: ["typescript", "cleanarchitecture", "frontend", "webdev", "types"]
@@ -7,153 +7,152 @@ published: true
 ---
 
 ## 背景と課題
+Web アプリケーションでは、バックエンドから返ってくるレスポンスをそのまま UI に渡すと、  
+`undefined` などの予期せぬ値が発生し、実行時にクラッシュしてしまうケースが多くあります。  
+特に **API エラー** は HTTP ステータスコードだけでなく、エラーメッセージや詳細情報を持つことが多く、  
+型安全に扱うのが難しい点が課題です。
 
-Webアプリケーションでは、バックエンドから取得したデータを UI に反映させる際に、**API エラー**を安全に扱うことが重要です。  
-従来は、`any` や `unknown` をそのまま扱い、`response.error` などを直接参照するケースが多く、型安全性が低下します。  
-その結果、実行時に `undefined` 参照エラーが発生し、ユーザー体験を損ねるケースが頻発します。
+- **動的なエラー構造**：同じ API でもエラー種別が複数存在し、型定義が煩雑になる  
+- **ランタイムエラー**：`response.data` が `undefined` になると `response.data.message` で例外が発生  
+- **保守性の低下**：エラー種別が増えるたびに `if` 文を書き直す必要がある  
 
-特に **複雑な UI 状態**（例えば、複数のタブやモーダルを同時に扱う場合）では、状態遷移が増える分、型安全性を保つことが難しくなります。  
-そこで、TypeScript の **Discriminated Union** と **exhaustive never-check** を組み合わせて、API エラー処理を型安全に実装する方法を紹介します。
+そこで、TypeScript の **Discriminated Union** と **exhaustive never-check** を組み合わせることで、  
+「エラー種別を漏れなく処理できる」型安全なコードを実現します。
 
 ## 解決アーキテクチャ
+1. **共通の discriminant プロパティ**（例：`type`）を持つエラー型を定義  
+2. 各エラー種別をユニオン型にまとめ、`type` で区別  
+3. `switch` 文で `type` を分岐し、**never** 型を使って未処理ケースを検知  
+4. UI では `useState` で `ApiResponse<T>` を管理し、`isLoading`・`error`・`data` を分離  
 
-1. **API レスポンスを Discriminated Union で定義**  
-   - 成功時 (`SuccessResponse`) と失敗時 (`ErrorResponse`) を明示的に区別。  
-   - `type` フィールドをディスクリミネータに設定。
-
-2. **型ガード関数**  
-   - `isSuccessResponse` / `isErrorResponse` を実装し、実行時に型を絞り込む。
-
-3. **exhaustive never-check**  
-   - `switch` 文で `type` を分岐し、`default` で `never` を返すことで、将来の変更を検知。
-
-4. **UI コンポーネントでの状態管理**  
-   - `useState` で `ApiState` を保持し、`loading`・`data`・`error` を分離。  
-   - `error` は `ErrorResponse` 型で安全に扱える。
-
-5. **Python での API エラー例**  
-   - バックエンド側で同様の構造を返す例を示し、フロントエンドとの整合性を確認。
+この設計により、  
+- コンパイル時に「未処理のエラー種別があるか」を検出  
+- `undefined` へのアクセスを防止  
+- 新しいエラー種別を追加する際は、型定義と `switch` の両方を更新するだけ  
 
 ## 実装コード
 
-### 1. TypeScript での API レスポンス型定義
+### 1. API レスポンスとエラー型の定義
 
 ```ts
-// apiTypes.ts
+// src/types/api.ts
 export type SuccessResponse<T> = {
   type: 'success';
   data: T;
 };
 
-export type ErrorResponse = {
-  type: 'error';
-  status: number;
+export type NotFoundError = {
+  type: 'not_found';
   message: string;
 };
 
-export type ApiResponse<T> = SuccessResponse<T> | ErrorResponse;
+export type ValidationError = {
+  type: 'validation';
+  errors: Record<string, string>;
+};
 
-// 型ガード
-export function isSuccessResponse<T>(res: ApiResponse<T>): res is SuccessResponse<T> {
-  return res.type === 'success';
-}
+export type ServerError = {
+  type: 'server';
+  code: number;
+  message: string;
+};
 
-export function isErrorResponse(res: ApiResponse<any>): res is ErrorResponse {
-  return res.type === 'error';
+export type ApiError =
+  | NotFoundError
+  | ValidationError
+  | ServerError;
+
+export type ApiResponse<T> = SuccessResponse<T> | ApiError;
+```
+
+- `type` プロパティを discriminant として使用  
+- `ApiError` は複数のエラー種別をユニオン化  
+- `ApiResponse<T>` は成功時とエラー時を統一的に扱える  
+
+### 2. API 呼び出しと型安全なハンドリング
+
+```ts
+// src/api/user.ts
+import { ApiResponse, SuccessResponse, ApiError } from '../types/api';
+
+export async function fetchUser(id: string): Promise<ApiResponse<User>> {
+  try {
+    const res = await fetch(`/api/users/${id}`);
+    if (!res.ok) {
+      // エラー種別を判定して返却
+      const errorBody = await res.json();
+      switch (res.status) {
+        case 404:
+          return { type: 'not_found', message: errorBody.message };
+        case 422:
+          return { type: 'validation', errors: errorBody.errors };
+        default:
+          return { type: 'server', code: res.status, message: errorBody.message };
+      }
+    }
+    const data = await res.json();
+    return { type: 'success', data } as SuccessResponse<User>;
+  } catch (e) {
+    // ネットワークエラー等は server エラーとして扱う
+    return { type: 'server', code: 0, message: (e as Error).message };
+  }
 }
 ```
 
-### 2. React コンポーネントでの状態管理
+- `switch` で `res.status` を分岐し、`type` を明示的に返却  
+- `as SuccessResponse<User>` で型アサーションを行い、`type` を揃える  
+
+### 3. React コンポーネントでの利用例
 
 ```tsx
-// UserList.tsx
-import React, { useEffect, useState } from 'react';
-import { ApiResponse, isSuccessResponse, isErrorResponse } from './apiTypes';
+// src/components/UserProfile.tsx
+import { useEffect, useState } from 'react';
+import { fetchUser, ApiResponse } from '../api/user';
 
-type User = { id: number; name: string };
+type User = { id: string; name: string; email: string };
 
-const fetchUsers = async (): Promise<ApiResponse<User[]>> => {
-  try {
-    const res = await fetch('/api/users');
-    const json = await res.json();
-    if (res.ok) {
-      return { type: 'success', data: json };
-    } else {
-      return { type: 'error', status: res.status, message: json.message };
-    }
-  } catch (e) {
-    return { type: 'error', status: 500, message: 'Network error' };
-  }
-};
-
-const UserList: React.FC = () => {
-  const [state, setState] = useState<ApiResponse<User[]> | null>(null);
+export default function UserProfile({ userId }: { userId: string }) {
+  const [state, setState] = useState<ApiResponse<User> | null>(null);
 
   useEffect(() => {
-    fetchUsers().then(setState);
-  }, []);
+    fetchUser(userId).then(setState);
+  }, [userId]);
 
   if (!state) return <div>Loading...</div>;
 
-  // exhaustive never-check
+  // exhaustive check with never
   switch (state.type) {
     case 'success':
       return (
-        <ul>
-          {state.data.map(u => (
-            <li key={u.id}>{u.name}</li>
-          ))}
-        </ul>
+        <div>
+          <h2>{state.data.name}</h2>
+          <p>{state.data.email}</p>
+        </div>
       );
-    case 'error':
-      return <div>Error {state.status}: {state.message}</div>;
+    case 'not_found':
+      return <div>User not found: {state.message}</div>;
+    case 'validation':
+      return (
+        <div>
+          <h3>Validation Errors</h3>
+          <ul>
+            {Object.entries(state.errors).map(([field, msg]) => (
+              <li key={field}>
+                {field}: {msg}
+              </li>
+            ))}
+          </ul>
+        </div>
+      );
+    case 'server':
+      return <div>Server error ({state.code}): {state.message}</div>;
     default:
-      // ここで never 型になるため、型安全性が保証される
+      // never 型で未処理ケースを検知
       const _exhaustiveCheck: never = state;
       return null;
   }
-};
-
-export default UserList;
-```
-
-### 3. Python バックエンドでの同構造レスポンス
-
-```python
-# views.py (Django Rest Framework の例)
-from rest_framework.response import Response
-from rest_framework import status
-
-def get_users(request):
-    try:
-        users = User.objects.all()
-        data = [{'id': u.id, 'name': u.name} for u in users]
-        return Response({'type': 'success', 'data': data}, status=status.HTTP_200_OK)
-    except Exception as e:
-        return Response(
-            {'type': 'error', 'status': 500, 'message': str(e)},
-            status=status.HTTP_500_INTERNAL_SERVER_ERROR
-        )
-```
-
-> **ポイント**  
-> - フロントエンドとバックエンドで同じ `type` フィールドを使うことで、型安全性を確保。  
-> - Python では `Response` に `type` を付与し、TypeScript で `isSuccessResponse` / `isErrorResponse` が正しく判定できるようにする。
-
-## ハマりやすい注意点
-
-| 項目 | 具体例 | 回避策 |
-|------|--------|--------|
-| **ディスクリミネータの名前が重複** | `type` 以外に `status` などを使うと衝突 | `kind` や `result` など一意の名前を採用 |
-| **型ガードの実装忘れ** | `isSuccessResponse` を呼ばずに直接 `state.data` を参照 | 型ガードを必ず呼び出し、`never` チェックを入れる |
-| **API 変更時の型不一致** | バックエンドで `error` フィールド名を変える | API ドキュメントを更新し、型定義を同期 |
-| **React の `useState` の初期値** | `null` ではなく `undefined` を使うと型推論が曖昧 | `useState<ApiResponse<T> | null>(null)` と明示 |
-| **exhaustive never-check の忘れ** | `switch` の `default` を省略 | `default: const _exhaustive: never = state;` を必ず書く |
-
----
-
-TypeScript の Discriminated Union と exhaustive never-check を活用することで、**API エラー処理の型安全性**を高め、実行時の `undefined` 参照エラーを未然に防ぐことができます。  
-特に UI が
+}
+``
 
 ---
 
