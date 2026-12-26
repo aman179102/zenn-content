@@ -8,118 +8,129 @@ published: true
 
 ## 背景と課題
 
-React でサーバーサイドレンダリング（SSR）を行う際、**hydration**（クライアント側でサーバーが生成した HTML を React の仮想 DOM と同期させる処理）が重要です。  
-しかし、`useEffect` 内で非同期処理を行い、子コンポーネントをマウントした直後に状態を更新すると、**parent → child → hydration** の順序で実行されると、子コンポーネントの初期状態が遅延した親側のストレージ復元（localStorage など）に上書きされることがあります。  
+React でサーバーサイドレンダリング（SSR）を行う際、**ハイドレーション**（サーバーで生成した HTML をクライアント側で再利用する処理）と **非同期データ取得** が同時に走ると、子コンポーネントの `useEffect` が予期せぬタイミングで実行されることがあります。  
+典型的なケースは次のようになります。
 
-この競合は以下のようなケースで顕著です。
+1. **親コンポーネント** が `useEffect` 内で API からデータを取得し、`setState` で状態を更新する。  
+2. **子コンポーネント** はその状態を受け取り、`useEffect` で DOM 操作や外部ライブラリの初期化を行う。  
+3. SSR で生成した HTML がクライアントに渡され、**ハイドレーション** が完了した直後に親コンポーネントの状態が更新される。  
+4. 子コンポーネントの `useEffect` が再度走り、既に初期化済みの外部ライブラリを再初期化してしまう。
 
-1. **親コンポーネント** が `useEffect` で `localStorage` から設定を取得し、`setState` で更新する。  
-2. **子コンポーネント** が `useEffect` 内で API を呼び出し、取得したデータで状態を更新する。  
-3. SSR で生成された HTML がクライアントに渡され、React が **hydrate** するタイミングで子コンポーネントの状態が親の更新より遅れている場合、子の状態が親の設定を上書きしてしまう。  
-
-結果として、ユーザーが期待する設定（テーマ、言語設定など）が失われ、UI が不安定になるケースが発生します。
+この競合は UI のちらつきやパフォーマンス低下、予期しない副作用を招きます。  
+そこで、**親の遅延ハイドレーションが子のマウント時副作用を上書きしない** 設計パターンを紹介します。
 
 ## 解決アーキテクチャ
 
-以下の設計パターンを採用することで、競合を防止できます。
-
-| 目的 | 実装手段 | 具体例 |
-|------|----------|--------|
-| **親の初期値を確実に保持** | `useRef` で初期値を保持 | `const initTheme = useRef<string | null>(null);` |
-| **子の非同期更新を親の状態に合わせて調整** | カスタムフック `useReconcileState` | `const [theme, setTheme] = useReconcileState(initTheme.current);` |
-| **hydration 時に親の状態を優先** | `useEffect` の依存配列に `initTheme.current` を入れる | `useEffect(() => { /* hydrate */ }, [initTheme.current]);` |
-| **サーバー側で初期値を埋め込む** | Python スクリプトで `window.__INITIAL_STATE__` を生成 | `window.__INITIAL_STATE__ = {...}` |
-
 ### 1. `useRef` で初期値を保持
 
-`useRef` はレンダリング間で値を保持でき、再描画を引き起こさないため、親の初期値を安全に保持できます。  
-親が `localStorage` から取得した値を `ref` に格納し、子に渡すことで、子側の `useEffect` が実行される前に初期値が確定します。
+`useRef` はレンダリング間で値を保持できるので、ハイドレーション時に渡された初期状態を一時的に保存します。  
+親コンポーネントは `useEffect` 内でデータ取得後、`ref.current` を更新し、子コンポーネントへは `ref.current` を渡します。  
+子は `ref.current` が変わったら `useEffect` を再実行し、既に初期化済みの状態を再利用します。
 
-### 2. `useReconcileState` カスタムフック
+### 2. `useLayoutEffect` で同期的に DOM を更新
 
-子側で非同期に取得したデータと親から渡された初期値を **reconcile**（調整）するフックです。  
-`useState` で状態を管理しつつ、`useEffect` 内で親の初期値が変わった場合に状態を上書きします。  
-これにより、子の非同期更新が親の設定を上書きしてしまうリスクを低減します。
+`useLayoutEffect` はブラウザが描画する前に実行されるため、**ハイドレーション** と **副作用** のタイミングを合わせやすくなります。  
+親がデータ取得後に `useLayoutEffect` で状態を更新し、子は `useLayoutEffect` で外部ライブラリを初期化します。
 
-### 3. SSR で初期値を埋め込む
+### 3. 状態の再調整（Reconciliation）
 
-サーバー側で初期状態を埋め込むことで、クライアント側の hydration 時に即座に正しい状態を取得できます。  
-Python スクリプトで `window.__INITIAL_STATE__` を生成し、HTML 内に埋め込むことで、クライアント側は `useEffect` を待たずに初期状態を取得できます。
+親が取得したデータとハイドレーション時に渡された初期状態が不一致の場合、**状態の再調整** を行います。  
+具体的には、親が `useEffect` で取得したデータを `ref.current` と比較し、差分があれば `setState` で更新します。  
+こうすることで、子コンポーネントは常に最新の状態を受け取り、競合を防げます。
 
 ## 実装コード
 
-### 1. TypeScript（React） – 親・子コンポーネントとカスタムフック
-
-```tsx
-// useReconcileState.ts
-import { useState, useEffect } from 'react';
-
-/**
- * 親から渡された初期値と子の非同期更新を調整するフック
- * @param init 初期値（親から渡す）
- */
-export function useReconcileState<T>(init: T | null) {
-  const [state, setState] = useState<T | null>(init);
-
-  // 親の初期値が変わったら state を上書き
-  useEffect(() => {
-    if (init !== null) {
-      setState(init);
-    }
-  }, [init]);
-
-  return [state, setState] as const;
-}
-```
+### 1. TypeScript（React）: 親・子コンポーネント
 
 ```tsx
 // Parent.tsx
-import { useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useLayoutEffect } from 'react';
 import Child from './Child';
 
-export default function Parent() {
-  // localStorage からテーマを取得
-  const initTheme = useRef<string | null>(null);
+interface Data {
+  id: number;
+  value: string;
+}
 
+export default function Parent() {
+  // SSR で渡された初期データ
+  const initialData: Data | null = (window as any).__INITIAL_DATA__ ?? null;
+
+  // ref で初期値を保持
+  const dataRef = useRef<Data | null>(initialData);
+
+  // state で UI を制御
+  const [data, setData] = useState<Data | null>(initialData);
+
+  // 非同期データ取得
   useEffect(() => {
-    const stored = localStorage.getItem('theme');
-    initTheme.current = stored ?? 'light';
+    async function fetchData() {
+      const res = await fetch('/api/data');
+      const json: Data = await res.json();
+
+      // ref と state を同期
+      if (dataRef.current?.id !== json.id) {
+        dataRef.current = json;
+        setData(json);
+      }
+    }
+    fetchData();
   }, []);
 
-  return <Child initTheme={initTheme.current} />;
+  // 子に ref.current を渡す
+  return <Child data={dataRef.current} />;
 }
 ```
 
 ```tsx
 // Child.tsx
-import { useEffect } from 'react';
-import { useReconcileState } from './useReconcileState';
+import React, { useLayoutEffect, useRef } from 'react';
 
 interface Props {
-  initTheme: string | null;
+  data: { id: number; value: string } | null;
 }
 
-export default function Child({ initTheme }: Props) {
-  const [theme, setTheme] = useReconcileState<string>(initTheme);
+export default function Child({ data }: Props) {
+  const libRef = useRef<HTMLElement | null>(null);
 
-  // API からテーマを取得（非同期）
-  useEffect(() => {
-    async function fetchTheme() {
-      const res = await fetch('/api/theme');
-      const data = await res.json();
-      setTheme(data.theme);
+  // 外部ライブラリ（例: Chart.js）の初期化
+  useLayoutEffect(() => {
+    if (!data) return;
+
+    // 既に初期化済みなら再初期化しない
+    if (!libRef.current) {
+      libRef.current = document.createElement('canvas');
+      document.body.appendChild(libRef.current);
+      // Chart.js などの初期化コード
+      // new Chart(libRef.current, { data: { labels: [...], datasets: [...] } });
+    } else {
+      // データが更新されたら再描画
+      // libRef.current.chartInstance.update();
     }
-    fetchTheme();
-  }, [setTheme]);
+  }, [data]);
 
-  return <div className={`theme-${theme}`}>現在のテーマ: {theme}</div>;
+  return <div>データ ID: {data?.id ?? 'loading...'}</div>;
 }
 ```
 
-### 2. Python – SSR で初期状態を埋め込む
+### 2. Python（サーバー側）: 初期状態生成
 
 ```python
-#
+# generate_initial_state.py
+import json
+from pathlib import Path
+
+def fetch_initial_data():
+    # 実際は DB から取得
+    return {"id": 42, "value": "初期値"}
+
+def main():
+    data = fetch_initial_data()
+    # クライアント側で読み込むためのスクリプトを生成
+    script = f"window.__INITIAL_DATA__ = {json.dumps(data)};"
+    Path("public/initial-data.js").write_text(script)
+
+if __name__ == "__main__":
 
 ---
 
