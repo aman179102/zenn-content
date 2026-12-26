@@ -1,5 +1,5 @@
 ---
-title: "FastAPI × asyncpgで高スループットAPIを構築する実践パターン"
+title: "FastAPI × asyncpg で高スループットAPIを実現する実践パターン"
 emoji: "⚡"
 type: "tech"
 topics: ["python", "fastapi", "postgresql", "asyncio", "backend"]
@@ -7,14 +7,72 @@ published: true
 ---
 
 ## 背景と課題
-FastAPI は非同期 I/O を前提とした高速な Web フレームワークですが、データベースアクセスがボトルネックになるケースが多いです。  
-特に PostgreSQL を利用する場合、`asyncpg` を使っても **connection pooling** と **statement caching** を適切に構成しないと、リクエスト数が増えるとスループットが急激に低下します。  
-また、FastAPI の **lifespan** コンテキストを使わずに毎リクエストで接続を確立したり、同期 I/O を呼び出したりすると **event-loop blocking** が発生し、スケールアウトが難しくなります。
+FastAPI は非同期 I/O を標準でサポートしており、Python で高速な REST API を構築する際に人気があります。  
+しかし、データベースアクセスがボトルネックになるケースが多く、特に **PostgreSQL** を扱う場合は `asyncpg` を併用することで大きく性能が向上します。  
+実際に運用する際に直面しやすい課題は次のとおりです。
 
-本記事では、以下のポイントを実装例と共に紹介します。
+| 課題 | 影響 |
+|------|------|
+| コネクションプールの設定ミス | 接続数不足でリクエストがタイムアウト |
+| ステートメントキャッシュの未活用 | 1回目のクエリ実行時にパースコストが発生 |
+| ライフサイクル管理の不備 | アプリ起動時にプール作成が遅延、終了時に接続が残る |
+| イベントループをブロックする処理 | CPU 集中型タスクでレスポンスが遅延 |
 
-- `asyncpg` の **connection pool** を FastAPI の lifespan で管理
-- **statement caching**（prepared statement）を有効活
+この記事では、上記課題を解決しつつ **高スループット** を実現するための実践パターンを紹介します。
+
+## 解決アーキテクチャ
+1. **Connection Pooling**  
+   `asyncpg.create_pool()` で `min_size` と `max_size` を適切に設定し、リクエストごとに接続を確立・破棄しないようにします。  
+2. **Statement Caching**  
+   `asyncpg` は内部でステートメントキャッシュを持っていますが、明示的に `prepare()` して再利用することでキャッシュヒット率を高めます。  
+3. **Lifespan Context Management**  
+   FastAPI の `lifespan` イベントを利用して、アプリ起動時にプールを作成し、終了時にクリーンアップします。  
+4. **Event‑Loop Blocking の回避**  
+   CPU 集中型処理は `asyncio.to_thread()` で別スレッドにオフロードし、イベントループをブロックしないようにします。
+
+## 実装コード
+
+### 1. FastAPI + asyncpg アプリ（Python）
+
+```python
+# main.py
+from fastapi import FastAPI, Depends, HTTPException
+from asyncpg import Pool, Connection
+from asyncpg.pool import Pool as AsyncpgPool
+import asyncio
+from typing import List
+
+app = FastAPI()
+
+# ---------- Lifespan ----------
+@app.on_event("startup")
+async def startup():
+    """
+    アプリ起動時に asyncpg のコネクションプールを作成。
+    min_size: 10 で即時応答を確保
+    max_size: 50 で同時接続数を制限
+    statement_cache_size: 100 でキャッシュヒット率を向上
+    """
+    app.state.pool: AsyncpgPool = await asyncpg.create_pool(
+        dsn="postgresql://user:password@localhost:5432/dbname",
+        min_size=10,
+        max_size=50,
+        statement_cache_size=100,
+        init=init_pool,  # プール初期化時にステートメントをプリペア
+    )
+
+@app.on_event("shutdown")
+async def shutdown():
+    """
+    アプリ終了時にプールをクローズしてリソースを解放。
+    """
+    await app.state.pool.close()
+
+
+# ---------- Pool 初期化 ----------
+async def init_pool(conn: Connection):
+    """
+    プールに入る
 
 ---
 
