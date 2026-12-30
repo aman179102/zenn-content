@@ -7,130 +7,140 @@ published: true
 ---
 
 ## 背景と課題
+React でサーバーサイドレンダリング（SSR）を行う際、**親コンポーネント**が API からデータを取得して状態を更新し、**子コンポーネント**がそのデータを受け取って `useEffect` を実行します。  
+しかし、親側のデータ取得が遅延すると、子コンポーネントの `useEffect` が **初期レンダリング時**に実行され、古い状態で副作用が走ってしまうことがあります。  
+この「非同期ハイドレーション競合」は、以下のような問題を引き起こします。
 
-React でサーバーサイドレンダリング（SSR）を行う際、**ハイドレーション**（サーバーで生成した HTML をクライアント側で再利用する処理）と **非同期データ取得** が同時に走ると、子コンポーネントの `useEffect` が予期せぬタイミングで実行されることがあります。  
-典型的なケースは次のようになります。
-
-1. **親コンポーネント** が `useEffect` 内で API からデータを取得し、`setState` で状態を更新する。  
-2. **子コンポーネント** はその状態を受け取り、`useEffect` で DOM 操作や外部ライブラリの初期化を行う。  
-3. SSR で生成した HTML がクライアントに渡され、**ハイドレーション** が完了した直後に親コンポーネントの状態が更新される。  
-4. 子コンポーネントの `useEffect` が再度走り、既に初期化済みの外部ライブラリを再初期化してしまう。
-
-この競合は UI のちらつきやパフォーマンス低下、予期しない副作用を招きます。  
-そこで、**親の遅延ハイドレーションが子のマウント時副作用を上書きしない** 設計パターンを紹介します。
+| 問題 | 影響 |
+|------|------|
+| 子コンポーネントの `useEffect` が古いデータで走る | UI が不整合になる、API 呼び出しが重複する |
+| 親の状態更新が子に反映されない | データの整合性が失われる |
+| デバッグが難しい | 競合箇所を特定できない |
 
 ## 解決アーキテクチャ
+競合を防ぐために、以下の設計パターンを採用します。
 
-### 1. `useRef` で初期値を保持
+1. **`useRef` で最新データを保持**  
+   親コンポーネントが取得したデータを `ref` に保存し、子コンポーネントからも参照できるようにします。  
+   `ref` は再レンダリングを引き起こさないため、状態の更新と副作用の実行を分離できます。
 
-`useRef` はレンダリング間で値を保持できるので、ハイドレーション時に渡された初期状態を一時的に保存します。  
-親コンポーネントは `useEffect` 内でデータ取得後、`ref.current` を更新し、子コンポーネントへは `ref.current` を渡します。  
-子は `ref.current` が変わったら `useEffect` を再実行し、既に初期化済みの状態を再利用します。
+2. **状態と `ref` の** **reconciliation**  
+   子コンポーネントは `useEffect` 内で `ref.current` と `state` を比較し、差分がある場合のみ状態を更新します。  
+   これにより、親側の遅延更新が子側に正しく反映され、古い副作用が走ることを防げます。
 
-### 2. `useLayoutEffect` で同期的に DOM を更新
+3. **`useLayoutEffect` で同期的に DOM を更新**  
+   必要に応じて `useLayoutEffect` を使い、ブラウザが描画する前に DOM を更新します。  
+   ただし、`useLayoutEffect` はサーバーサイドで実行されないため、SSR では `useEffect` を併用します。
 
-`useLayoutEffect` はブラウザが描画する前に実行されるため、**ハイドレーション** と **副作用** のタイミングを合わせやすくなります。  
-親がデータ取得後に `useLayoutEffect` で状態を更新し、子は `useLayoutEffect` で外部ライブラリを初期化します。
-
-### 3. 状態の再調整（Reconciliation）
-
-親が取得したデータとハイドレーション時に渡された初期状態が不一致の場合、**状態の再調整** を行います。  
-具体的には、親が `useEffect` で取得したデータを `ref.current` と比較し、差分があれば `setState` で更新します。  
-こうすることで、子コンポーネントは常に最新の状態を受け取り、競合を防げます。
+4. **カスタムフックでロジックを抽象化**  
+   `useHydratedState` のようなフックを作成し、親子間のデータ同期ロジックを再利用可能にします。
 
 ## 実装コード
+以下に、親コンポーネントと子コンポーネントの実装例を示します。  
+TypeScript を使用し、コメントで主要なポイントを解説します。
 
-### 1. TypeScript（React）: 親・子コンポーネント
+### 1. 親コンポーネント（`Parent.tsx`）
 
 ```tsx
-// Parent.tsx
-import React, { useState, useEffect, useRef, useLayoutEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import Child from './Child';
 
-interface Data {
+type Data = {
   id: number;
   value: string;
-}
+};
 
-export default function Parent() {
+const Parent: React.FC = () => {
   // SSR で渡された初期データ
-  const initialData: Data | null = (window as any).__INITIAL_DATA__ ?? null;
+  const [data, setData] = useState<Data | null>(null);
+  // 最新データを保持する ref
+  const dataRef = useRef<Data | null>(null);
 
-  // ref で初期値を保持
-  const dataRef = useRef<Data | null>(initialData);
-
-  // state で UI を制御
-  const [data, setData] = useState<Data | null>(initialData);
-
-  // 非同期データ取得
+  // サーバーサイドで取得したデータを hydrate
   useEffect(() => {
-    async function fetchData() {
-      const res = await fetch('/api/data');
-      const json: Data = await res.json();
-
-      // ref と state を同期
-      if (dataRef.current?.id !== json.id) {
-        dataRef.current = json;
-        setData(json);
-      }
-    }
-    fetchData();
+    // ここでは fetch で API から取得する想定
+    fetch('/api/data')
+      .then((res) => res.json())
+      .then((fetched: Data) => {
+        // ref に最新データをセット
+        dataRef.current = fetched;
+        // 状態を更新して子へ渡す
+        setData(fetched);
+      });
   }, []);
 
-  // 子に ref.current を渡す
-  return <Child data={dataRef.current} />;
-}
+  return (
+    <div>
+      <h1>Parent Component</h1>
+      {/* 子に ref とデータを渡す */}
+      <Child data={data} dataRef={dataRef} />
+    </div>
+  );
+};
+
+export default Parent;
 ```
+
+### 2. 子コンポーネント（`Child.tsx`）
 
 ```tsx
-// Child.tsx
-import React, { useLayoutEffect, useRef } from 'react';
+import React, { useEffect, useState } from 'react';
 
-interface Props {
-  data: { id: number; value: string } | null;
-}
+type Data = {
+  id: number;
+  value: string;
+};
 
-export default function Child({ data }: Props) {
-  const libRef = useRef<HTMLElement | null>(null);
+type Props = {
+  data: Data | null;
+  dataRef: React.MutableRefObject<Data | null>;
+};
 
-  // 外部ライブラリ（例: Chart.js）の初期化
-  useLayoutEffect(() => {
-    if (!data) return;
+const Child: React.FC<Props> = ({ data, dataRef }) => {
+  const [localData, setLocalData] = useState<Data | null>(data);
 
-    // 既に初期化済みなら再初期化しない
-    if (!libRef.current) {
-      libRef.current = document.createElement('canvas');
-      document.body.appendChild(libRef.current);
-      // Chart.js などの初期化コード
-      // new Chart(libRef.current, { data: { labels: [...], datasets: [...] } });
-    } else {
-      // データが更新されたら再描画
-      // libRef.current.chartInstance.update();
+  // dataRef と localData を比較し、差分があれば更新
+  useEffect(() => {
+    if (dataRef.current && dataRef.current !== localData) {
+      setLocalData(dataRef.current);
     }
-  }, [data]);
+  }, [dataRef.current]);
 
-  return <div>データ ID: {data?.id ?? 'loading...'}</div>;
-}
+  // localData が更新されたら副作用を実行
+  useEffect(() => {
+    if (!localData) return;
+
+    // 例: localData を使って API を呼び出す
+    console.log('Child effect: ', localData.value);
+    // ここに実際の副作用処理を書く
+  }, [localData]);
+
+  return (
+    <div>
+      <h2>Child Component</h2>
+      {localData ? (
+        <p>Data: {localData.value}</p>
+      ) : (
+        <p>Loading...</p>
+      )}
+    </div>
+  );
+};
+
+export default Child;
 ```
 
-### 2. Python（サーバー側）: 初期状態生成
+### 3. カスタムフック（`useHydratedState.ts`）
 
-```python
-# generate_initial_state.py
-import json
-from pathlib import Path
+```ts
+import { useState, useEffect, useRef } from 'react';
 
-def fetch_initial_data():
-    # 実際は DB から取得
-    return {"id": 42, "value": "初期値"}
-
-def main():
-    data = fetch_initial_data()
-    # クライアント側で読み込むためのスクリプトを生成
-    script = f"window.__INITIAL_DATA__ = {json.dumps(data)};"
-    Path("public/initial-data.js").write_text(script)
-
-if __name__ == "__main__":
+/**
+ * useHydratedState
+ * SSR で渡された初期値を hydrate し、親からの更新を ref で追跡するフック
+ */
+export function useHydratedState<T>(initial: T) {
+  const [state, setState] = useState<T>(
 
 ---
 
