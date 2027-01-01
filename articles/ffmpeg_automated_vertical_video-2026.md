@@ -7,154 +7,149 @@ published: true
 ---
 
 ## 背景と課題
-近年、TikTok や Instagram Reels などの縦型ショート動画が急速に拡大しています。  
-そのため、動画制作の自動化が求められる場面が増えてきました。  
-しかし、縦型動画は 1080×1920 の解像度で、テキストオーバーレイや字幕を正確に配置する必要があります。  
-さらに、音声合成で生成した SRT ファイルを使い、字幕を自動で同期させることも重要です。  
+近年、TikTokやInstagram Reels などの縦型ショート動画が爆発的に人気を集めています。  
+しかし、動画を 1080×1920 の縦長フォーマットに合わせて編集し、テキストオーバーレイや字幕を自動で付与する作業は、手作業だと時間がかかります。  
+特に、**音声読み上げ**（edge‑tts）で生成した WordBoundary SRT を使って字幕を同期させる場合、複数のツールを組み合わせる必要があります。  
 
-主な課題は次の通りです。
-
-1. **画像オーバーレイ**：Pillow でテキストやロゴを縦長レイアウトに合わせて描画。  
-2. **字幕同期**：edge‑tts の WordBoundary 出力を SRT に変換し、正確なタイミングで表示。  
-3. **FFmpeg の filter_complex**：複数の入力（映像、オーバーレイ画像、字幕）を組み合わせ、縦型にリサイズ。  
-4. **パイプラインの自動化**：Python から Bash スクリプトへ、またはすべて Python で実行できる構成。  
+本記事では、Python と FFmpeg を組み合わせた完全自動パイプラインを構築し、  
+1. Pillow で画像オーバーレイを生成  
+2. edge‑tts で音声と WordBoundary SRT を取得  
+3. FFmpeg の filter_complex を使って 1080×1920 の縦長動画に統合  
+という一連の流れを実装例とともに解説します。
 
 ## 解決アーキテクチャ
-以下のような構成で実装します。
-
 ```
 ┌───────────────┐
-│ ① 画像生成 (Pillow) │
-└─────┬─────────┘
-      │
-┌─────▼─────────┐
-│ ② SRT 生成 (edge‑tts) │
-└─────┬─────────┘
-      │
-┌─────▼─────────┐
-│ ③ FFmpeg で合成 │
-└─────┬─────────┘
-      │
-┌─────▼─────────┐
-│ ④ 出力動画 (1080x1920) │
-└────────────────┘
+│ ① Pillow      │
+│ 画像オーバーレイ生成 │
+└───────┬───────┘
+        │
+┌───────▼───────┐
+│ ② edge‑tts    │
+│ 音声 & WordBoundary SRT 生成 │
+└───────┬───────┘
+        │
+┌───────▼───────┐
+│ ③ FFmpeg      │
+│ filter_complex で 1080×1920 縦長動画に統合 │
+└───────────────┘
 ```
 
-- **画像生成**：Pillow でタイトル・サブタイトル・ロゴを縦長に配置し、PNG で保存。  
-- **SRT 生成**：edge‑tts の WordBoundary JSON をパースし、`start` と `end` をミリ秒単位で計算。  
-- **FFmpeg 合成**：`filter_complex` で `scale`, `overlay`, `subtitles` を組み合わせ、縦型にリサイズ。  
-- **自動化**：Python で全工程を呼び出し、必要に応じて Bash スクリプトで FFmpeg を実行。
+- **Pillow**: テキストや図形を描画した PNG を作成し、後で FFmpeg で合成。  
+- **edge‑tts**: `--word_boundary` オプションで SRT を取得。  
+- **FFmpeg**: `-filter_complex` で映像・音声・字幕・オーバーレイを同時に処理。  
+- **Python**: 上記をスクリプト化し、パラメータを外部化して再利用性を高める。
 
 ## 実装コード
 
-### 1. Pillow で縦型オーバーレイ画像を作成
+### 1. Pillow でオーバーレイ画像を生成（Python）
 
 ```python
 # overlay_generator.py
 import os
 from PIL import Image, ImageDraw, ImageFont
 
-# 1080x1920 の縦長キャンバスを作成
-WIDTH, HEIGHT = 1080, 1920
-bg_color = (255, 255, 255)  # 白背景
-image = Image.new('RGBA', (WIDTH, HEIGHT), bg_color)
-draw = ImageDraw.Draw(image)
+def create_overlay(text: str, output_path: str, size=(1080, 1920)):
+    """
+    1080x1920 の縦長画像にテキストを描画し PNG で保存
+    """
+    # 背景は透明に設定
+    img = Image.new('RGBA', size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
 
-# フォント設定（日本語対応）
-font_path = "/usr/share/fonts/truetype/noto/NotoSansJP-Regular.otf"
-title_font = ImageFont.truetype(font_path, 120)
-subtitle_font = ImageFont.truetype(font_path, 80)
+    # フォント設定（システムフォントを使用）
+    font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    font = ImageFont.truetype(font_path, 120)
 
-# テキスト配置
-title = "縦型ショート動画"
-subtitle = "Python + FFmpeg で自動生成"
-draw.text((50, 200), title, font=title_font, fill=(0, 0, 0))
-draw.text((50, 350), subtitle, font=subtitle_font, fill=(100, 100, 100))
+    # テキストサイズ取得
+    text_width, text_height = draw.textsize(text, font=font)
 
-# ロゴを左下に配置（任意）
-logo = Image.open("logo.png").convert("RGBA")
-logo = logo.resize((200, 200))
-image.paste(logo, (WIDTH - 250, HEIGHT - 250), logo)
+    # 画面中央に配置
+    x = (size[0] - text_width) / 2
+    y = (size[1] - text_height) / 2
 
-# 画像を PNG で保存
-output_path = "overlay.png"
-image.save(output_path, format="PNG")
-print(f"Overlay image saved to {output_path}")
-```
+    # テキスト描画（白色、影付き）
+    shadow_color = (0, 0, 0, 128)
+    draw.text((x+5, y+5), text, font=font, fill=shadow_color)
+    draw.text((x, y), text, font=font, fill=(255, 255, 255, 255))
 
-> **ポイント**  
-> - `ImageFont.truetype` で日本語フォントを指定。  
-> - `overlay.png` はアルファチャンネル付きで保存し、FFmpeg の `overlay` フィルタで透明度を保ちます。
-
-### 2. edge‑tts で生成した WordBoundary を SRT に変換
-
-```python
-# srt_generator.py
-import json
-import subprocess
-import sys
-from pathlib import Path
-
-def generate_srt(json_path: Path, srt_path: Path):
-    with open(json_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-
-    # WordBoundary は start, end をミリ秒で返す
-    words = data["WordBoundary"]
-    with open(srt_path, "w", encoding="utf-8") as out:
-        for i, w in enumerate(words, start=1):
-            start_ms = int(w["start"])
-            end_ms = int(w["end"])
-            text = w["word"]
-
-            # SRT タイムスタンプ形式
-            def ms_to_srt(ms):
-                h = ms // 3600000
-                m = (ms % 3600000) // 60000
-                s = (ms % 60000) // 1000
-                ms2 = ms % 1000
-                return f"{h:02}:{m:02}:{s:02},{ms2:03}"
-
-            out.write(f"{i}\n")
-            out.write(f"{ms_to_srt(start_ms)} --> {ms_to_srt(end_ms)}\n")
-            out.write(f"{text}\n\n")
-
-    print(f"SRT file generated: {srt_path}")
+    # PNG で保存
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    img.save(output_path, format='PNG')
+    print(f"Overlay saved: {output_path}")
 
 if __name__ == "__main__":
-    # edge‑tts で生成した JSON を引数で渡す
-    json_file = Path(sys.argv[1])
-    srt_file = Path(sys.argv[2])
-    generate_srt(json_file, srt_file)
+    create_overlay("こんにちは！", "output/overlay.png")
 ```
 
-> **ポイント**  
-> - `edge‑tts` の `WordBoundary` は JSON で出力されるため、Python で簡単にパース。  
-> - SRT タイムスタンプは `HH:MM:SS,mmm` 形式に変換。
+- **ポイント**  
+  - 透明背景 (`RGBA`) を使うことで、後の合成時にレイヤーとして重ねられます。  
+  - フォントパスは環境に合わせて変更してください。  
 
-### 3. Bash スクリプトで FFmpeg を実行
+### 2. edge‑tts で音声と WordBoundary SRT を取得（Python）
+
+```python
+# tts_generator.py
+import subprocess
+import json
+import os
+
+def synthesize(text: str, output_dir: str):
+    """
+    edge‑tts で音声と WordBoundary SRT を生成
+    """
+    os.makedirs(output_dir, exist_ok=True)
+    audio_path = os.path.join(output_dir, "audio.mp3")
+    srt_path = os.path.join(output_dir, "subtitles.srt")
+
+    # edge‑tts CLI コマンド
+    cmd = [
+        "edge-tts",
+        "--text", text,
+        "--voice", "ja-JP-NanamiNeural",
+        "--output", audio_path,
+        "--word_boundary", srt_path
+    ]
+
+    # 実行
+    subprocess.run(cmd, check=True)
+    print(f"Audio saved: {audio_path}")
+    print(f"SRT saved: {srt_path}")
+
+if __name__ == "__main__":
+    sample_text = "今日は天気がいいですね。"
+    synthesize(sample_text, "output/tts")
+```
+
+- **ポイント**  
+  - `--word_boundary` オプションで SRT を自動生成。  
+  - `--voice` は日本語の音声に合わせて変更可能。  
+
+### 3. FFmpeg で縦長動画を合成（Bash スクリプト）
 
 ```bash
 #!/usr/bin/env bash
 # ffmpeg_pipeline.sh
-
 set -euo pipefail
 
-# 入力映像（縦型にリサイズ済み）
-INPUT_VIDEO="input.mp4"
+# 変数設定
+VIDEO_IN="input/scene.mp4"          # 1080x1920 でない場合はリサイズ
+OVERLAY_IMG="output/overlay.png"
+AUDIO_IN="output/tts/audio.mp3"
+SRT_IN="output/tts/subtitles.srt"
+OUTPUT="output/final_video.mp4"
 
-# 生成したオーバーレイ画像と SRT
-OVERLAY_IMG="overlay.png"
-SUBS_SRT="subtitles.srt"
+# 1. 入力動画を 1080x1920 にリサイズ（必要なら）
+ffmpeg -y -i "$VIDEO_IN" -vf "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2" \
+       -c:a copy "temp/scene_resized.mp4"
 
-# 出力動画
-OUTPUT_VIDEO="final_output.mp4"
+# 2. filter_complex でオーバーレイ・字幕・音声を統合
+ffmpeg -y -i "temp/scene_resized.mp4" -i "$OVERLAY_IMG" -i "$AUDIO_IN" -vf \
+"overlay=0:0, \
+subtitles='$SRT_IN':force_style='FontName=DejaVu Sans,FontSize=48,PrimaryColour=&HFFFFFF&'" \
+-c:a aac -b:a 192k -movflags +faststart "$OUTPUT"
 
-# FFmpeg filter_complex
-# 1) 1080x1920 にスケール
-# 2) overlay で PNG を合成
-# 3) subtitles で SRT を表示
-ffmpeg -y -
+echo "
 
 ---
 
